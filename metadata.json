@@ -1,0 +1,6 @@
+{
+  "name": "Celestial Sextant",
+  "description": "Optical camera sextant using USNO & French IMCCE Nautical Almanacs with accelerometer/gyroscope sensor-fusion dampening to calculate latitude and longitude.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

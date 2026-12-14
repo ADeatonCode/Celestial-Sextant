@@ -1,0 +1,90 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidSightRecord(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.bodyId is string && data.bodyId.size() >= 1 && data.bodyId.size() <= 40 &&
+        data.bodyName is string && data.bodyName.size() >= 1 && data.bodyName.size() <= 60 &&
+        data.limb is string && data.limb in ['LOWER', 'UPPER', 'CENTER'] &&
+        data.almanacStandard is string && data.almanacStandard in ['USNO', 'IMCCE'] &&
+        data.observedAtEpochMs is int && data.observedAtEpochMs > 0 &&
+        data.sextantAltDeg is number && data.sextantAltDeg >= -10.0 && data.sextantAltDeg <= 95.0 &&
+        data.observedAltDeg is number && data.observedAltDeg >= -10.0 && data.observedAltDeg <= 95.0 &&
+        data.azimuthDeg is number && data.azimuthDeg >= 0.0 && data.azimuthDeg <= 360.0 &&
+        data.phoneLat is number && data.phoneLat >= -90.0 && data.phoneLat <= 90.0 &&
+        data.phoneLon is number && data.phoneLon >= -180.0 && data.phoneLon <= 180.0 &&
+        data.phoneLocationAvailable is bool &&
+        data.ghaDeg is number && data.ghaDeg >= 0.0 && data.ghaDeg <= 360.0 &&
+        data.decDeg is number && data.decDeg >= -90.0 && data.decDeg <= 90.0 &&
+        data.dampingTauSec is number && data.dampingTauSec >= 0.05 && data.dampingTauSec <= 10.0 &&
+        data.jitterArcMin is number && data.jitterArcMin >= 0.0 && data.jitterArcMin <= 1000.0 &&
+        data.includedInFix is bool &&
+        data.notes is string && data.notes.size() <= 200 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/sights/{sightId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(sightId);
+
+      allow create: if isOwner(userId) &&
+        isValidId(sightId) &&
+        incoming().keys().hasAll([
+          'userId', 'bodyId', 'bodyName', 'limb', 'almanacStandard',
+          'observedAtEpochMs', 'sextantAltDeg', 'observedAltDeg', 'azimuthDeg',
+          'phoneLat', 'phoneLon', 'phoneLocationAvailable',
+          'ghaDeg', 'decDeg', 'dampingTauSec', 'jitterArcMin',
+          'includedInFix', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'userId', 'bodyId', 'bodyName', 'limb', 'almanacStandard',
+          'observedAtEpochMs', 'sextantAltDeg', 'observedAltDeg', 'azimuthDeg',
+          'phoneLat', 'phoneLon', 'phoneLocationAvailable',
+          'ghaDeg', 'decDeg', 'dampingTauSec', 'jitterArcMin',
+          'includedInFix', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidSightRecord(incoming(), userId);
+
+      allow update: if isValidSightRecord(incoming(), userId) &&
+        isOwner(userId) &&
+        isValidId(sightId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().observedAtEpochMs == existing().observedAtEpochMs &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['includedInFix', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['includedInFix', 'notes', 'updatedAt'])
+        );
+
+      allow delete: if isOwner(userId) && isValidId(sightId);
+    }
+  }
+}

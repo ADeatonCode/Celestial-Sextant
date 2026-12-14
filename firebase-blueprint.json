@@ -1,0 +1,125 @@
+{
+  "entities": {
+    "SightRecord": {
+      "title": "SightRecord",
+      "description": "A recorded celestial sextant observation including celestial body, altitude, azimuth, almanac ephemeris, and phone GPS latitude/longitude at the time of sight.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID"
+        },
+        "bodyId": {
+          "type": "string",
+          "description": "Canonical identifier of the celestial body (e.g., SUN, MOON, VENUS, POLARIS, SIRIUS)"
+        },
+        "bodyName": {
+          "type": "string",
+          "description": "Display name of the celestial body"
+        },
+        "limb": {
+          "type": "string",
+          "enum": ["LOWER", "UPPER", "CENTER"],
+          "description": "Observed limb of the body"
+        },
+        "almanacStandard": {
+          "type": "string",
+          "enum": ["USNO", "IMCCE"],
+          "description": "Almanac standard used for sight reduction (USNO Nautical Almanac or French IMCCE Éphémérides Nautiques)"
+        },
+        "observedAtEpochMs": {
+          "type": "integer",
+          "description": "UTC epoch timestamp in milliseconds when the sight was taken"
+        },
+        "sextantAltDeg": {
+          "type": "number",
+          "description": "Dampened sextant altitude (Hs) in decimal degrees"
+        },
+        "observedAltDeg": {
+          "type": "number",
+          "description": "Corrected observed altitude (Ho) in decimal degrees after index error, dip, refraction, semi-diameter, and parallax"
+        },
+        "azimuthDeg": {
+          "type": "number",
+          "description": "Observed azimuth (Az / Zn) in decimal degrees (0 to 360)"
+        },
+        "phoneLat": {
+          "type": "number",
+          "description": "Phone GPS latitude at the time of sight in decimal degrees (-90 to 90)"
+        },
+        "phoneLon": {
+          "type": "number",
+          "description": "Phone GPS longitude at the time of sight in decimal degrees (-180 to 180)"
+        },
+        "phoneLocationAvailable": {
+          "type": "boolean",
+          "description": "True when the phone provided a live GPS/network location fix at sight capture"
+        },
+        "ghaDeg": {
+          "type": "number",
+          "description": "Greenwich Hour Angle (GHA / AHvo) in decimal degrees (0 to 360)"
+        },
+        "decDeg": {
+          "type": "number",
+          "description": "Declination in decimal degrees (-90 to 90)"
+        },
+        "dampingTauSec": {
+          "type": "number",
+          "description": "Sensor-fusion dampening time constant tau in seconds"
+        },
+        "jitterArcMin": {
+          "type": "number",
+          "description": "RMS angular pitch jitter in arcminutes during sight capture"
+        },
+        "includedInFix": {
+          "type": "boolean",
+          "description": "Whether this sight is included in the active Marcq St-Hilaire celestial fix calculation"
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional navigator notes for this sight"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when sight was saved (clients must submit FieldValue.serverTimestamp())"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when sight was last updated (clients must submit FieldValue.serverTimestamp())"
+        }
+      },
+      "required": [
+        "userId",
+        "bodyId",
+        "bodyName",
+        "limb",
+        "almanacStandard",
+        "observedAtEpochMs",
+        "sextantAltDeg",
+        "observedAltDeg",
+        "azimuthDeg",
+        "phoneLat",
+        "phoneLon",
+        "phoneLocationAvailable",
+        "ghaDeg",
+        "decDeg",
+        "dampingTauSec",
+        "jitterArcMin",
+        "includedInFix",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/sights/{sightId}": {
+      "schema": {
+        "$ref": "#/entities/SightRecord"
+      },
+      "description": "Per-user celestial sextant sight logbook storing body, altitude, azimuth, almanac ephemeris, and phone GPS lat/lon at sight time."
+    }
+  }
+}

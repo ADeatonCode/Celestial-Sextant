@@ -1,0 +1,89 @@
+package com.example.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.doublePreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.almanac.AlmanacStandard
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.sextantDataStore: DataStore<Preferences> by preferencesDataStore(name = "sextant_calibration")
+
+data class SextantSettings(
+    val almanacStandard: AlmanacStandard = AlmanacStandard.USNO,
+    val dampingTauSec: Double = 1.2,
+    val indexErrorArcMin: Double = 0.0,
+    val heightOfEyeMeters: Double = 2.0,
+    val artificialHorizon: Boolean = true,
+    val temperatureCelsius: Double = 15.0,
+    val pressureHpa: Double = 1013.25,
+    val drLatDeg: Double = 37.7749,
+    val drLonDeg: Double = -122.4194,
+    val nightVisionRed: Boolean = false
+)
+
+class SextantPreferencesRepository(context: Context) {
+
+    private val dataStore = context.applicationContext.sextantDataStore
+
+    val settingsFlow: Flow<SextantSettings> = dataStore.data.map { prefs ->
+        SextantSettings(
+            almanacStandard = AlmanacStandard.fromCode(prefs[KEY_ALMANAC]),
+            dampingTauSec = prefs[KEY_DAMPING_TAU] ?: 1.2,
+            indexErrorArcMin = prefs[KEY_INDEX_ERROR] ?: 0.0,
+            heightOfEyeMeters = prefs[KEY_HEIGHT_OF_EYE] ?: 2.0,
+            artificialHorizon = prefs[KEY_ARTIFICIAL_HORIZON] ?: true,
+            temperatureCelsius = prefs[KEY_TEMP_C] ?: 15.0,
+            pressureHpa = prefs[KEY_PRESSURE_HPA] ?: 1013.25,
+            drLatDeg = prefs[KEY_DR_LAT] ?: 37.7749,
+            drLonDeg = prefs[KEY_DR_LON] ?: -122.4194,
+            nightVisionRed = prefs[KEY_NIGHT_VISION] ?: false
+        )
+    }
+
+    suspend fun updateSettings(transform: (SextantSettings) -> SextantSettings) {
+        dataStore.edit { prefs ->
+            val current = SextantSettings(
+                almanacStandard = AlmanacStandard.fromCode(prefs[KEY_ALMANAC]),
+                dampingTauSec = prefs[KEY_DAMPING_TAU] ?: 1.2,
+                indexErrorArcMin = prefs[KEY_INDEX_ERROR] ?: 0.0,
+                heightOfEyeMeters = prefs[KEY_HEIGHT_OF_EYE] ?: 2.0,
+                artificialHorizon = prefs[KEY_ARTIFICIAL_HORIZON] ?: true,
+                temperatureCelsius = prefs[KEY_TEMP_C] ?: 15.0,
+                pressureHpa = prefs[KEY_PRESSURE_HPA] ?: 1013.25,
+                drLatDeg = prefs[KEY_DR_LAT] ?: 37.7749,
+                drLonDeg = prefs[KEY_DR_LON] ?: -122.4194,
+                nightVisionRed = prefs[KEY_NIGHT_VISION] ?: false
+            )
+            val updated = transform(current)
+            prefs[KEY_ALMANAC] = updated.almanacStandard.code
+            prefs[KEY_DAMPING_TAU] = updated.dampingTauSec.coerceIn(0.15, 3.5)
+            prefs[KEY_INDEX_ERROR] = updated.indexErrorArcMin.coerceIn(-60.0, 60.0)
+            prefs[KEY_HEIGHT_OF_EYE] = updated.heightOfEyeMeters.coerceIn(0.0, 100.0)
+            prefs[KEY_ARTIFICIAL_HORIZON] = updated.artificialHorizon
+            prefs[KEY_TEMP_C] = updated.temperatureCelsius.coerceIn(-40.0, 60.0)
+            prefs[KEY_PRESSURE_HPA] = updated.pressureHpa.coerceIn(850.0, 1080.0)
+            prefs[KEY_DR_LAT] = updated.drLatDeg.coerceIn(-89.9, 89.9)
+            prefs[KEY_DR_LON] = updated.drLonDeg.coerceIn(-180.0, 180.0)
+            prefs[KEY_NIGHT_VISION] = updated.nightVisionRed
+        }
+    }
+
+    private companion object {
+        val KEY_ALMANAC = stringPreferencesKey("almanac_standard")
+        val KEY_DAMPING_TAU = doublePreferencesKey("damping_tau_sec")
+        val KEY_INDEX_ERROR = doublePreferencesKey("index_error_arcmin")
+        val KEY_HEIGHT_OF_EYE = doublePreferencesKey("height_of_eye_m")
+        val KEY_ARTIFICIAL_HORIZON = booleanPreferencesKey("artificial_horizon")
+        val KEY_TEMP_C = doublePreferencesKey("temp_c")
+        val KEY_PRESSURE_HPA = doublePreferencesKey("pressure_hpa")
+        val KEY_DR_LAT = doublePreferencesKey("dr_lat")
+        val KEY_DR_LON = doublePreferencesKey("dr_lon")
+        val KEY_NIGHT_VISION = booleanPreferencesKey("night_vision_red")
+    }
+}

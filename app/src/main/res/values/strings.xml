@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">Celestial Sextant</string>
+    <string name="nav_sextant">Sextant</string>
+    <string name="nav_almanac">Almanac</string>
+    <string name="nav_fix">Fix Plot</string>
+    <string name="nav_calibrate">Calibrate</string>
+    <string name="camera_permission_title">Optical Horizon Viewfinder</string>
+    <string name="camera_permission_desc">Camera access aligns the horizon reticle with celestial bodies while accelerometer and gyroscope fusion dampens hand and vessel motion.</string>
+    <string name="camera_permission_button">Enable Camera Viewfinder</string>
+    <string name="almanac_usno">USNO Nautical Almanac</string>
+    <string name="almanac_imcce">IMCCE Éphémérides Nautiques</string>
+    <string name="shoot_sight">Shoot Sight</string>
+    <string name="averaging_sight">Averaging…</string>
+    <string name="night_vision_cd">Toggle red bridge night vision</string>
+</resources>
