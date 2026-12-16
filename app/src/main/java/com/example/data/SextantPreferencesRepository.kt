@@ -18,6 +18,7 @@ data class SextantSettings(
     val almanacStandard: AlmanacStandard = AlmanacStandard.USNO,
     val dampingTauSec: Double = 1.2,
     val indexErrorArcMin: Double = 0.0,
+    val azimuthBiasDeg: Double = 0.0,
     val heightOfEyeMeters: Double = 2.0,
     val artificialHorizon: Boolean = true,
     val temperatureCelsius: Double = 15.0,
@@ -36,6 +37,7 @@ class SextantPreferencesRepository(context: Context) {
             almanacStandard = AlmanacStandard.fromCode(prefs[KEY_ALMANAC]),
             dampingTauSec = prefs[KEY_DAMPING_TAU] ?: 1.2,
             indexErrorArcMin = prefs[KEY_INDEX_ERROR] ?: 0.0,
+            azimuthBiasDeg = prefs[KEY_AZIMUTH_BIAS] ?: 0.0,
             heightOfEyeMeters = prefs[KEY_HEIGHT_OF_EYE] ?: 2.0,
             artificialHorizon = prefs[KEY_ARTIFICIAL_HORIZON] ?: true,
             temperatureCelsius = prefs[KEY_TEMP_C] ?: 15.0,
@@ -52,6 +54,7 @@ class SextantPreferencesRepository(context: Context) {
                 almanacStandard = AlmanacStandard.fromCode(prefs[KEY_ALMANAC]),
                 dampingTauSec = prefs[KEY_DAMPING_TAU] ?: 1.2,
                 indexErrorArcMin = prefs[KEY_INDEX_ERROR] ?: 0.0,
+                azimuthBiasDeg = prefs[KEY_AZIMUTH_BIAS] ?: 0.0,
                 heightOfEyeMeters = prefs[KEY_HEIGHT_OF_EYE] ?: 2.0,
                 artificialHorizon = prefs[KEY_ARTIFICIAL_HORIZON] ?: true,
                 temperatureCelsius = prefs[KEY_TEMP_C] ?: 15.0,
@@ -63,7 +66,8 @@ class SextantPreferencesRepository(context: Context) {
             val updated = transform(current)
             prefs[KEY_ALMANAC] = updated.almanacStandard.code
             prefs[KEY_DAMPING_TAU] = updated.dampingTauSec.coerceIn(0.15, 3.5)
-            prefs[KEY_INDEX_ERROR] = updated.indexErrorArcMin.coerceIn(-60.0, 60.0)
+            prefs[KEY_INDEX_ERROR] = updated.indexErrorArcMin.coerceIn(-600.0, 600.0)
+            prefs[KEY_AZIMUTH_BIAS] = updated.azimuthBiasDeg.coerceIn(-180.0, 180.0)
             prefs[KEY_HEIGHT_OF_EYE] = updated.heightOfEyeMeters.coerceIn(0.0, 100.0)
             prefs[KEY_ARTIFICIAL_HORIZON] = updated.artificialHorizon
             prefs[KEY_TEMP_C] = updated.temperatureCelsius.coerceIn(-40.0, 60.0)
@@ -78,6 +82,7 @@ class SextantPreferencesRepository(context: Context) {
         val KEY_ALMANAC = stringPreferencesKey("almanac_standard")
         val KEY_DAMPING_TAU = doublePreferencesKey("damping_tau_sec")
         val KEY_INDEX_ERROR = doublePreferencesKey("index_error_arcmin")
+        val KEY_AZIMUTH_BIAS = doublePreferencesKey("azimuth_bias_deg")
         val KEY_HEIGHT_OF_EYE = doublePreferencesKey("height_of_eye_m")
         val KEY_ARTIFICIAL_HORIZON = booleanPreferencesKey("artificial_horizon")
         val KEY_TEMP_C = doublePreferencesKey("temp_c")

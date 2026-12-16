@@ -146,7 +146,8 @@ object AlmanacEngine {
             }
         }
         val sdApplied = sdSign * ephemeris.semiDiameterArcMin
-        val parallaxApplied = ephemeris.horizontalParallaxArcMin * cos(haDeg.coerceIn(0.0, 90.0) * DEG_TO_RAD)
+        val centerHaDeg = (haDeg + sdApplied / 60.0).coerceIn(0.0, 90.0)
+        val parallaxApplied = ephemeris.horizontalParallaxArcMin * cos(centerHaDeg * DEG_TO_RAD)
 
         val hoDeg = haDeg + (-refraction + sdApplied + parallaxApplied) / 60.0
 
@@ -160,6 +161,76 @@ object AlmanacEngine {
             parallaxArcMin = parallaxApplied,
             observedAltDeg = hoDeg
         )
+    }
+
+    /**
+     * Converts geocentric computed altitude [hcDeg] of a body's center to its apparent optical
+     * altitude in the sky (including atmospheric refraction lift and lunar/solar parallax drop)
+     * so AR sky markers align accurately with the real camera image.
+     */
+    fun apparentSkyAltitudeDeg(
+        hcDeg: Double,
+        ephemeris: EphemerisData,
+        standard: AlmanacStandard,
+        temperatureCelsius: Double = 15.0,
+        pressureHpa: Double = 1013.25
+    ): Double {
+        var ha = hcDeg
+        repeat(2) {
+            val refraction = computeRefractionArcMin(
+                apparentAltDeg = ha,
+                standard = standard,
+                temperatureCelsius = temperatureCelsius,
+                pressureHpa = pressureHpa
+            )
+            val parallax = ephemeris.horizontalParallaxArcMin * cos(ha.coerceIn(0.0, 90.0) * DEG_TO_RAD)
+            ha = (hcDeg + (refraction - parallax) / 60.0).coerceIn(-89.5, 89.5)
+        }
+        return ha
+    }
+
+    /**
+     * Solves the exact instrument Index Error (in arcminutes) required so that a measured raw
+     * sextant altitude [measuredHsDeg] aimed at [limb] (Lower Limb, Upper Limb, or Center) of a
+     * known celestial target produces an observed altitude Ho matching true almanac [trueHcDeg].
+     */
+    fun solveIndexErrorForKnownTarget(
+        measuredHsDeg: Double,
+        trueHcDeg: Double,
+        limb: ObservedLimb,
+        ephemeris: EphemerisData,
+        standard: AlmanacStandard,
+        heightOfEyeMeters: Double,
+        artificialHorizon: Boolean,
+        temperatureCelsius: Double = 15.0,
+        pressureHpa: Double = 1013.25
+    ): Double {
+        val firstPass = correctAltitude(
+            sextantAltDeg = measuredHsDeg,
+            limb = limb,
+            ephemeris = ephemeris,
+            standard = standard,
+            indexErrorArcMin = 0.0,
+            heightOfEyeMeters = heightOfEyeMeters,
+            artificialHorizon = artificialHorizon,
+            temperatureCelsius = temperatureCelsius,
+            pressureHpa = pressureHpa
+        )
+        var ieArcMin = (trueHcDeg - firstPass.observedAltDeg) * 60.0
+        // Single refinement step so refraction & parallax are evaluated at the calibrated Ha
+        val refined = correctAltitude(
+            sextantAltDeg = measuredHsDeg,
+            limb = limb,
+            ephemeris = ephemeris,
+            standard = standard,
+            indexErrorArcMin = ieArcMin,
+            heightOfEyeMeters = heightOfEyeMeters,
+            artificialHorizon = artificialHorizon,
+            temperatureCelsius = temperatureCelsius,
+            pressureHpa = pressureHpa
+        )
+        ieArcMin += (trueHcDeg - refined.observedAltDeg) * 60.0
+        return ieArcMin.coerceIn(-600.0, 600.0)
     }
 
     private fun computeRefractionArcMin(

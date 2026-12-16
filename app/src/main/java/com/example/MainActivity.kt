@@ -269,6 +269,10 @@ private fun AuthenticatedSextantShell(
                                 onAdjustMicrometer = viewModel::setMicrometerTrim,
                                 onToggleNightVision = viewModel::toggleNightVision,
                                 onShootSight = { viewModel.captureDampedSight() },
+                                onShootClosestInHud = viewModel::captureClosestInHudCircle,
+                                onCalibrateOnTarget = viewModel::calibrateOnKnownTarget,
+                                onResetOpticalCalibration = viewModel::resetOpticalCalibration,
+                                onCameraVerticalFovChanged = viewModel::updateCameraVerticalFov,
                                 onPermissionsUpdated = viewModel::refreshLocationPermission
                             )
 
@@ -296,6 +300,7 @@ private fun AuthenticatedSextantShell(
                                 userEmail = userEmail,
                                 onUpdateDampingTau = viewModel::updateDampingTau,
                                 onUpdateCalibration = viewModel::updateCalibration,
+                                onResetOpticalCalibration = viewModel::resetOpticalCalibration,
                                 onSyncDrFromPhoneGps = viewModel::syncDrFromPhoneGps,
                                 onSignOut = {
                                     viewModel.stopHardwareSensors()

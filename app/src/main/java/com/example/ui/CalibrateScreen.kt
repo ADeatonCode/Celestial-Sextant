@@ -56,6 +56,7 @@ fun CalibrateScreen(
     userEmail: String?,
     onUpdateDampingTau: (Double) -> Unit,
     onUpdateCalibration: ((SextantSettings) -> SextantSettings) -> Unit,
+    onResetOpticalCalibration: () -> Unit,
     onSyncDrFromPhoneGps: () -> Unit,
     onSignOut: () -> Unit
 ) {
@@ -89,34 +90,46 @@ fun CalibrateScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "Tune sensor-fusion swell dampening, sextant index error, refraction, and DR position.",
+                        text = "Tune adaptive swell dampening, optical sky alignment (IE & compass bias), refraction, and DR position.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            // 1. Sensor-Fusion Dampening Card
+            // 1. Sensor-Fusion & Velocity-Adaptive Dampening Card
             item {
-                CalibrationCard(title = "Accelerometer + Gyroscope Dampening") {
+                CalibrationCard(title = "9-DOF Fusion & Adaptive Dampening") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Accel: ${if (liveState.sensor.hasAccelerometer) "ACTIVE" else "N/A"}",
+                            text = if (liveState.sensor.hasRotationVector) "9-DOF: FUSED" else "ACCEL/GYRO",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.secondary
                         )
                         Text(
-                            text = "Gyro: ${if (liveState.sensor.hasGyroscope) "FUSED" else "ACCEL ONLY"}",
+                            text = "Compass: ${liveState.sensor.compassAccuracy.shortLabel}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (liveState.sensor.compassAccuracy.needsFigureEight) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.secondary
+                            }
+                        )
+                        Text(
+                            text = String.format(Locale.US, "Lens: %.1f°", liveState.cameraVerticalFovDeg),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
+                    }
+                    if (liveState.sensor.compassAccuracy.needsFigureEight) {
+                        Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Mag: ${if (liveState.sensor.hasMagnetometer) "ACTIVE" else "N/A"}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.secondary
+                            text = "Magnetometer needs calibration: step away from metal and wave phone in a slow figure-8 motion.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
                         )
                     }
                     Spacer(modifier = Modifier.height(8.dp))
@@ -130,11 +143,16 @@ fun CalibrateScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Damping Time Constant (τ)",
+                            text = "Steady-Hold Damping (τ)",
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Text(
-                            text = String.format(Locale.US, "%.2f s", settings.dampingTauSec),
+                            text = String.format(
+                                Locale.US,
+                                "%.2f s (live %.2f s)",
+                                settings.dampingTauSec,
+                                liveState.sensor.effectiveTauSec
+                            ),
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -146,14 +164,49 @@ fun CalibrateScreen(
                         modifier = Modifier.testTag("calibration_damping_slider")
                     )
                     Text(
-                        text = "Higher τ increases smoothing against boat swell and hand tremor; lower τ responds faster when sweeping to the horizon.",
+                        text = "Adaptive mode tracks fast while panning so stars never lag, then automatically engages full τ damping when holding steady without shifting calibration.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            // 2. Almanac Standard & Night Vision
+            // 2. Optical Display Alignment (IE & Compass Bias)
+            item {
+                CalibrationCard(title = "Optical Display Alignment (IE & Compass)") {
+                    Text(
+                        text = "Tip: On the Sextant viewfinder, aim at the Moon, Sun (selecting LL or UL), or a bright star and tap Align to lock both offsets automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SliderRow(
+                        label = "Altitude Index Error (IE)",
+                        valueText = String.format(Locale.US, "%+.1f'", settings.indexErrorArcMin),
+                        value = settings.indexErrorArcMin.toFloat().coerceIn(-180f, 180f),
+                        range = -180f..180f,
+                        onChange = { v -> onUpdateCalibration { it.copy(indexErrorArcMin = v.toDouble()) } }
+                    )
+                    SliderRow(
+                        label = "Compass Azimuth Bias",
+                        valueText = String.format(Locale.US, "%+.1f°", settings.azimuthBiasDeg),
+                        value = settings.azimuthBiasDeg.toFloat().coerceIn(-180f, 180f),
+                        range = -180f..180f,
+                        onChange = { v -> onUpdateCalibration { it.copy(azimuthBiasDeg = v.toDouble()) } }
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = onResetOpticalCalibration,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("calibration_reset_optical_button")
+                    ) {
+                        Text("Reset Optical Offsets (IE 0.0' • Az 0.0°)")
+                    }
+                }
+            }
+
+            // 3. Almanac Standard & Night Vision
             item {
                 CalibrationCard(title = "Almanac Standard & Bridge Lighting") {
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -195,7 +248,7 @@ fun CalibrateScreen(
                 }
             }
 
-            // 3. Optical Corrections (IE, Height of Eye, Artificial Horizon, Refraction)
+            // 4. Optical Corrections (Height of Eye, Artificial Horizon, Refraction)
             item {
                 CalibrationCard(title = "Sight Reduction Corrections (Hs → Ho)") {
                     Row(
@@ -219,13 +272,6 @@ fun CalibrateScreen(
                         )
                     }
                     Spacer(modifier = Modifier.height(8.dp))
-                    SliderRow(
-                        label = "Index Error (IE)",
-                        valueText = String.format(Locale.US, "%+.1f'", settings.indexErrorArcMin),
-                        value = settings.indexErrorArcMin.toFloat(),
-                        range = -30f..30f,
-                        onChange = { v -> onUpdateCalibration { it.copy(indexErrorArcMin = v.toDouble()) } }
-                    )
                     if (!settings.artificialHorizon) {
                         SliderRow(
                             label = "Height of Eye",

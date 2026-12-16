@@ -1,7 +1,10 @@
 package com.example.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
@@ -34,26 +37,34 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CenterFocusStrong
+import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.GpsFixed
 import androidx.compose.material.icons.outlined.GpsOff
 import androidx.compose.material.icons.outlined.Remove
+import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,6 +74,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -75,25 +87,32 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.almanac.AlmanacEngine
 import com.example.almanac.AlmanacStandard
+import com.example.almanac.CelestialBody
 import com.example.almanac.ObservedLimb
+import com.example.sensors.BackCameraOrientationMath
 import com.example.ui.components.DampingWaveformCanvas
 import com.example.ui.components.SextantReticleCanvas
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.abs
 
 @Composable
 fun SextantCameraScreen(
     liveState: LiveSextantUiState,
     sightCount: Int,
     onSelectAlmanac: (AlmanacStandard) -> Unit,
-    onSelectBody: (com.example.almanac.CelestialBody) -> Unit,
+    onSelectBody: (CelestialBody) -> Unit,
     onSelectLimb: (ObservedLimb) -> Unit,
     onUpdateDampingTau: (Double) -> Unit,
     onAdjustMicrometer: (Double) -> Unit,
     onToggleNightVision: () -> Unit,
     onShootSight: () -> Unit,
+    onShootClosestInHud: (Float) -> Unit,
+    onCalibrateOnTarget: (CelestialBody, ObservedLimb) -> Unit,
+    onResetOpticalCalibration: () -> Unit,
+    onCameraVerticalFovChanged: (Double) -> Unit,
     onPermissionsUpdated: () -> Unit
 ) {
     val context = LocalContext.current
@@ -105,6 +124,11 @@ fun SextantCameraScreen(
     }
     var zoomRatio by remember { mutableFloatStateOf(1f) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
+    var showSkyOverlay by remember { mutableStateOf(true) }
+    var showAlignDialog by remember { mutableStateOf(false) }
+    var showCompassTipDialog by remember { mutableStateOf(false) }
+    var viewportWidthPx by remember { mutableIntStateOf(0) }
+    var viewportHeightPx by remember { mutableIntStateOf(0) }
 
     val permissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -119,6 +143,18 @@ fun SextantCameraScreen(
         boundCamera?.cameraControl?.setZoomRatio(zoomRatio)
     }
 
+    // Measure actual back-camera lens vertical FOV from Camera2 characteristics for exact AR scale
+    LaunchedEffect(viewportWidthPx, viewportHeightPx, hasCameraPermission) {
+        if (viewportWidthPx > 0 && viewportHeightPx > 0) {
+            val fovDeg = readBackCameraVerticalFovDeg(
+                context = context,
+                viewWidthPx = viewportWidthPx.toFloat(),
+                viewHeightPx = viewportHeightPx.toFloat()
+            )
+            onCameraVerticalFovChanged(fovDeg)
+        }
+    }
+
     val utcFormatter = remember {
         SimpleDateFormat("HH:mm:ss", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
@@ -128,325 +164,441 @@ fun SextantCameraScreen(
         "${utcFormatter.format(Date(liveState.utcEpochMs))} ${liveState.settings.almanacStandard.timeLabel}"
     }
 
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // 1. Live CameraX Viewfinder (or celestial backdrop if permission not yet granted)
-        if (hasCameraPermission) {
-            CameraXPreviewLayer(
-                onCameraBound = { boundCamera = it },
-                modifier = Modifier.fillMaxSize()
-            )
-            // Subtle readability gradient top & bottom
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colorStops = arrayOf(
-                                0.0f to MaterialTheme.colorScheme.background.copy(alpha = 0.72f),
-                                0.22f to Color.Transparent,
-                                0.62f to Color.Transparent,
-                                1.0f to MaterialTheme.colorScheme.background.copy(alpha = 0.94f)
-                            )
-                        )
-                    )
-            )
-        } else {
-            Image(
-                painter = painterResource(id = R.drawable.img_celestial_horizon_1797280806619),
-                contentDescription = "Optical horizon background",
-                contentScale = ContentScale.Crop,
-                alpha = 0.45f,
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-
-        // 2. Live Optical Horizon Reticle HUD (driven by damped accel+gyro sensor fusion)
-        SextantReticleCanvas(
-            dampenedAltDeg = liveState.altitudeCorrection.sextantAltDeg,
-            rollDeg = liveState.sensor.rollDeg,
-            isStable = liveState.sensor.isStable,
-            burstProgress = liveState.burstCapture.progress,
+        // 1. Optical Viewfinder Viewport (CameraX preview and Reticle Canvas share exact bounds
+        // so the crosshair center (cx, cy) always aligns pixel-for-pixel with the lens optical axis)
+        Box(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(bottom = 175.dp)
-        )
-
-        // 3. Top Bridge Telemetry Bar (respects status bar / camera cutout)
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
+                .weight(1f)
                 .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Chronometer + Almanac pill
-                Surface(
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.border(
-                        1.dp,
-                        MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
-                        RoundedCornerShape(12.dp)
-                    )
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = utcClock,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(MaterialTheme.colorScheme.primaryContainer)
-                                .clickable {
-                                    val next = if (liveState.settings.almanacStandard == AlmanacStandard.USNO) {
-                                        AlmanacStandard.IMCCE
-                                    } else {
-                                        AlmanacStandard.USNO
-                                    }
-                                    onSelectAlmanac(next)
-                                }
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                                .testTag("hud_almanac_toggle")
-                        ) {
-                            Text(
-                                text = liveState.settings.almanacStandard.shortLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                        }
-                    }
+                .onSizeChanged { size ->
+                    viewportWidthPx = size.width
+                    viewportHeightPx = size.height
                 }
+        ) {
+            if (hasCameraPermission) {
+                CameraXPreviewLayer(
+                    onCameraBound = { boundCamera = it },
+                    modifier = Modifier.fillMaxSize()
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.0f to MaterialTheme.colorScheme.background.copy(alpha = 0.72f),
+                                    0.28f to Color.Transparent,
+                                    0.85f to Color.Transparent,
+                                    1.0f to MaterialTheme.colorScheme.background.copy(alpha = 0.55f)
+                                )
+                            )
+                        )
+                )
+            } else {
+                Image(
+                    painter = painterResource(id = R.drawable.img_celestial_horizon_1797280806619),
+                    contentDescription = "Optical horizon background",
+                    contentScale = ContentScale.Crop,
+                    alpha = 0.45f,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
 
-                // GPS status + Night Vision Red toggle
+            // Live Optical Horizon Reticle HUD + AR Celestial Star/Body Overlay
+            // Uses fast calibrated tracking angles for lag-free AR projection & real Camera2 FOV
+            SextantReticleCanvas(
+                dampenedAltDeg = liveState.calibratedTrackingAltDeg,
+                azimuthDeg = liveState.calibratedTrackingAzimuthDeg,
+                rollDeg = liveState.sensor.rollDeg,
+                isStable = liveState.sensor.isStable,
+                burstProgress = liveState.burstCapture.progress,
+                skyBodies = liveState.skyOverlayBodies,
+                showSkyOverlay = showSkyOverlay,
+                zoomRatio = zoomRatio,
+                cameraVerticalFovDeg = liveState.cameraVerticalFovDeg,
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // Top Bridge Telemetry Bar (respects status bar / camera cutout)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    // Chronometer + Almanac pill
                     Surface(
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable {
-                                permissionsLauncher.launch(
-                                    arrayOf(
-                                        Manifest.permission.CAMERA,
-                                        Manifest.permission.ACCESS_FINE_LOCATION,
-                                        Manifest.permission.ACCESS_COARSE_LOCATION
-                                    )
-                                )
-                            }
-                            .testTag("hud_gps_pill")
+                        modifier = Modifier.border(
+                            1.dp,
+                            MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
+                            RoundedCornerShape(12.dp)
+                        )
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                imageVector = if (liveState.phoneLocation.available) {
-                                    Icons.Outlined.GpsFixed
-                                } else {
-                                    Icons.Outlined.GpsOff
-                                },
-                                contentDescription = "Phone GPS status",
-                                tint = if (liveState.phoneLocation.available) {
+                            Text(
+                                text = utcClock,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer)
+                                    .clickable {
+                                        val next = if (liveState.settings.almanacStandard == AlmanacStandard.USNO) {
+                                            AlmanacStandard.IMCCE
+                                        } else {
+                                            AlmanacStandard.USNO
+                                        }
+                                        onSelectAlmanac(next)
+                                    }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                                    .testTag("hud_almanac_toggle")
+                            ) {
+                                Text(
+                                    text = liveState.settings.almanacStandard.shortLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                    }
+
+                    // Compass accuracy + AR Sky toggle + GPS status + Night Vision toggle
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val magAcc = liveState.sensor.compassAccuracy
+                        Surface(
+                            color = if (magAcc.needsFigureEight) {
+                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.92f)
+                            } else {
+                                MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { showCompassTipDialog = true }
+                                .testTag("hud_compass_accuracy_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Explore,
+                                    contentDescription = "Compass calibration status",
+                                    tint = if (magAcc.needsFigureEight) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.secondary
+                                    },
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = magAcc.shortLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (magAcc.needsFigureEight) {
+                                        MaterialTheme.colorScheme.onErrorContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    }
+                                )
+                            }
+                        }
+
+                        Surface(
+                            color = if (showSkyOverlay) {
+                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.9f)
+                            } else {
+                                MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { showSkyOverlay = !showSkyOverlay }
+                                .testTag("hud_ar_sky_toggle")
+                        ) {
+                            Text(
+                                text = if (showSkyOverlay) "AR" else "AR OFF",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (showSkyOverlay) {
                                     MaterialTheme.colorScheme.secondary
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 },
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = if (liveState.phoneLocation.available) "GPS" else "NO GPS",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurface
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                             )
                         }
-                    }
 
-                    Surface(
-                        color = if (liveState.settings.nightVisionRed) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
-                        },
-                        shape = CircleShape,
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        IconButton(
-                            onClick = onToggleNightVision,
-                            modifier = Modifier.testTag("night_vision_toggle")
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    permissionsLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.CAMERA,
+                                            Manifest.permission.ACCESS_FINE_LOCATION,
+                                            Manifest.permission.ACCESS_COARSE_LOCATION
+                                        )
+                                    )
+                                }
+                                .testTag("hud_gps_pill")
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.NightsStay,
-                                contentDescription = stringResource(R.string.night_vision_cd),
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Live Altitude / Azimuth / Stability HUD Strip
-            Surface(
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(
-                        1.dp,
-                        MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                        RoundedCornerShape(14.dp)
-                    )
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        HudMetric(
-                            label = "Hs DAMPED",
-                            value = AlmanacEngine.formatDegMin(liveState.altitudeCorrection.sextantAltDeg),
-                            highlight = MaterialTheme.colorScheme.onSurface
-                        )
-                        HudMetric(
-                            label = "Ho CORR",
-                            value = AlmanacEngine.formatDegMin(liveState.altitudeCorrection.observedAltDeg),
-                            highlight = MaterialTheme.colorScheme.primary
-                        )
-                        HudMetric(
-                            label = "AZIMUTH",
-                            value = String.format(Locale.US, "%05.1f°", liveState.sensor.azimuthDeg),
-                            highlight = MaterialTheme.colorScheme.secondary
-                        )
-                        HudMetric(
-                            label = "JITTER σ",
-                            value = String.format(Locale.US, "%.1f'", liveState.sensor.jitterArcMin),
-                            highlight = if (liveState.sensor.isStable) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.error
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (liveState.phoneLocation.available) {
+                                        Icons.Outlined.GpsFixed
+                                    } else {
+                                        Icons.Outlined.GpsOff
+                                    },
+                                    contentDescription = "Phone GPS status",
+                                    tint = if (liveState.phoneLocation.available) {
+                                        MaterialTheme.colorScheme.secondary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = if (liveState.phoneLocation.available) "GPS" else "NO GPS",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
                             }
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    // Raw vs Damped live waveform visualization
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Column(modifier = Modifier.width(68.dp)) {
-                            Text(
-                                text = "RAW vs DAMP",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = String.format(Locale.US, "τ=%.2fs", liveState.sensor.dampingTauSec),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.secondary
-                            )
                         }
-                        DampingWaveformCanvas(
-                            rawHistory = liveState.sensor.rawHistory,
-                            dampedHistory = liveState.sensor.dampedHistory,
-                            modifier = Modifier.weight(1f)
-                        )
+
+                        Surface(
+                            color = if (liveState.settings.nightVisionRed) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                            },
+                            shape = CircleShape,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            IconButton(
+                                onClick = onToggleNightVision,
+                                modifier = Modifier.testTag("night_vision_toggle")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.NightsStay,
+                                    contentDescription = stringResource(R.string.night_vision_cd),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
                 }
-            }
 
-            // Camera + Location Permission Prompt if camera not enabled yet
-            if (!hasCameraPermission) {
+                // Live Altitude / Azimuth / Stability HUD Strip
                 Surface(
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.CameraAlt,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(28.dp)
+                        .border(
+                            1.dp,
+                            MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                            RoundedCornerShape(14.dp)
                         )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.camera_permission_title),
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            HudMetric(
+                                label = "Hs DAMPED",
+                                value = AlmanacEngine.formatDegMin(liveState.altitudeCorrection.sextantAltDeg),
+                                highlight = MaterialTheme.colorScheme.onSurface
                             )
-                            Text(
-                                text = "Enable Camera & GPS to align celestial targets and record phone Lat/Lon.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            HudMetric(
+                                label = "Ho CORR",
+                                value = AlmanacEngine.formatDegMin(liveState.altitudeCorrection.observedAltDeg),
+                                highlight = MaterialTheme.colorScheme.primary
+                            )
+                            HudMetric(
+                                label = "AZIMUTH",
+                                value = String.format(Locale.US, "%05.1f°", liveState.calibratedDampedAzimuthDeg),
+                                highlight = MaterialTheme.colorScheme.secondary
+                            )
+                            HudMetric(
+                                label = "JITTER σ",
+                                value = String.format(Locale.US, "%.1f'", liveState.sensor.jitterArcMin),
+                                highlight = if (liveState.sensor.isStable) {
+                                    MaterialTheme.colorScheme.secondary
+                                } else {
+                                    MaterialTheme.colorScheme.error
+                                }
                             )
                         }
-                        Button(
-                            onClick = {
-                                permissionsLauncher.launch(
-                                    arrayOf(
-                                        Manifest.permission.CAMERA,
-                                        Manifest.permission.ACCESS_FINE_LOCATION,
-                                        Manifest.permission.ACCESS_COARSE_LOCATION
-                                    )
-                                )
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.testTag("grant_camera_location_button")
+                        Spacer(modifier = Modifier.height(5.dp))
+                        // Raw vs Adaptive-Damped live waveform visualization
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text("Enable", style = MaterialTheme.typography.labelMedium)
+                            Column(modifier = Modifier.width(82.dp)) {
+                                Text(
+                                    text = if (liveState.sensor.isSlewing) "SLEW FAST" else "DAMP LOCK",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (liveState.sensor.isSlewing) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.secondary
+                                    }
+                                )
+                                Text(
+                                    text = String.format(Locale.US, "τ=%.2fs", liveState.sensor.effectiveTauSec),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            DampingWaveformCanvas(
+                                rawHistory = liveState.sensor.rawHistory,
+                                dampedHistory = liveState.sensor.dampedHistory,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
                     }
+                }
+
+                // Camera + Location Permission Prompt if camera not enabled yet
+                if (!hasCameraPermission) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CameraAlt,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(26.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.camera_permission_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Enable Camera & GPS to align celestial targets and record phone Lat/Lon.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    permissionsLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.CAMERA,
+                                            Manifest.permission.ACCESS_FINE_LOCATION,
+                                            Manifest.permission.ACCESS_COARSE_LOCATION
+                                        )
+                                    )
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.testTag("grant_camera_location_button")
+                            ) {
+                                Text("Enable", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Subtle Optical Offset Badge at bottom-left of viewfinder when calibrated
+            val hasCalOffset = abs(liveState.settings.indexErrorArcMin) > 0.05 ||
+                abs(liveState.settings.azimuthBiasDeg) > 0.05
+            if (hasCalOffset) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.80f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { showAlignDialog = true }
+                        .testTag("hud_calibration_offset_pill")
+                ) {
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "CAL IE %+.1f' • AZ %+.1f°",
+                            liveState.settings.indexErrorArcMin,
+                            liveState.settings.azimuthBiasDeg
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
                 }
             }
         }
 
-        // 4. Bottom Instrument Control Deck
+        // 2. Bottom Instrument Control Deck (cleanly below viewfinder so camera optical center is preserved)
         Surface(
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-            shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
             modifier = Modifier
-                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .border(
                     width = 1.dp,
                     color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                    shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
+                    shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
                 )
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp)
             ) {
-                // Body selector strip + predicted target guide
+                // Body selector strip + Closest HUD-circle auto-lock button
+                val hudRadiusDeg = (liveState.cameraVerticalFovDeg * 0.16) / zoomRatio.coerceIn(1f, 6f)
+                val closestInCircle = remember(liveState.skyOverlayBodies, zoomRatio, liveState.cameraVerticalFovDeg) {
+                    liveState.skyOverlayBodies
+                        .filter { it.angularDistanceDeg <= hudRadiusDeg }
+                        .minByOrNull { it.angularDistanceDeg }
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -454,6 +606,36 @@ fun SextantCameraScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    FilterChip(
+                        selected = closestInCircle != null,
+                        enabled = !liveState.burstCapture.capturing,
+                        onClick = { onShootClosestInHud(zoomRatio) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.GpsFixed,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = if (closestInCircle != null) {
+                                    "Closest • ${closestInCircle.displayName}"
+                                } else {
+                                    "Closest"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.secondary,
+                            selectedLeadingIconColor = MaterialTheme.colorScheme.secondary
+                        ),
+                        modifier = Modifier.testTag("body_chip_closest")
+                    )
+
                     val quickBodies = remember { AlmanacEngine.catalog.take(10) }
                     quickBodies.forEach { body ->
                         val selected = body.id == liveState.selectedBody.id
@@ -475,7 +657,7 @@ fun SextantCameraScreen(
                     }
                 }
 
-                // Target Almanac Preview + Limb + Damping Presets
+                // Target Almanac Preview + Limb (LL / UL / CTR for Sun & Moon)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -495,10 +677,10 @@ fun SextantCameraScreen(
                         )
                     }
 
-                    // Limb pills (only for Sun/Moon)
+                    // Limb pills (LL / UL / CTR for Sun & Moon)
                     if (liveState.selectedBody.hasDiskLimb) {
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            listOf(ObservedLimb.LOWER, ObservedLimb.UPPER).forEach { limb ->
+                            listOf(ObservedLimb.LOWER, ObservedLimb.UPPER, ObservedLimb.CENTER).forEach { limb ->
                                 val isSel = liveState.selectedLimb == limb
                                 Box(
                                     modifier = Modifier
@@ -508,7 +690,7 @@ fun SextantCameraScreen(
                                             else MaterialTheme.colorScheme.surfaceVariant
                                         )
                                         .clickable { onSelectLimb(limb) }
-                                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
                                         .testTag("limb_${limb.code.lowercase()}")
                                 ) {
                                     Text(
@@ -523,7 +705,7 @@ fun SextantCameraScreen(
                     }
                 }
 
-                // Damping Presets + Micrometer Fine Trim + Camera Zoom
+                // Damping Presets + Micrometer Fine Trim
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -535,7 +717,6 @@ fun SextantCameraScreen(
                         DampingPresetChip("Heavy", 2.60, liveState.sensor.dampingTauSec, onUpdateDampingTau)
                     }
 
-                    // Micrometer drum trim control
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -571,7 +752,7 @@ fun SextantCameraScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = String.format(Locale.US, "OPTICAL %.1fx", zoomRatio),
+                            text = String.format(Locale.US, "ZOOM %.1fx (%.0f°)", zoomRatio, liveState.cameraVerticalFovDeg / zoomRatio),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -585,43 +766,37 @@ fun SextantCameraScreen(
                             ),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(26.dp)
+                                .height(24.dp)
                                 .testTag("camera_zoom_slider")
                         )
                     }
                 }
 
-                // Primary Shoot Sight CTA + Sight Logbook Count Badge
+                // Primary Action Row: Log Count + Align Target Button + Shoot & Log CTA
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.height(50.dp)
+                    FilledTonalButton(
+                        onClick = { showAlignDialog = true },
+                        enabled = !liveState.burstCapture.capturing,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("align_target_button")
                     ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalArrangement = Arrangement.Center,
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(
-                                text = "$sightCount LOGGED",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.secondary
-                            )
-                            Text(
-                                text = if (liveState.sensor.isStable) "STABLE" else "HOLD STEADY",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (liveState.sensor.isStable) {
-                                    MaterialTheme.colorScheme.secondary
-                                } else {
-                                    MaterialTheme.colorScheme.primary
-                                }
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Outlined.CenterFocusStrong,
+                            contentDescription = "Align display on celestial target",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Align",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
 
                     Button(
@@ -634,33 +809,35 @@ fun SextantCameraScreen(
                         ),
                         modifier = Modifier
                             .weight(1f)
-                            .height(50.dp)
+                            .height(48.dp)
                             .testTag("shoot_sight_button")
                     ) {
                         if (liveState.burstCapture.capturing) {
                             CircularProgressIndicator(
                                 progress = { liveState.burstCapture.progress },
-                                modifier = Modifier.size(20.dp),
+                                modifier = Modifier.size(18.dp),
                                 color = MaterialTheme.colorScheme.onPrimary,
                                 strokeWidth = 2.5.dp
                             )
-                            Spacer(modifier = Modifier.width(10.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Averaging (${liveState.burstCapture.sampleCount}/20)…",
+                                text = liveState.burstCapture.label.ifBlank {
+                                    "Averaging (${liveState.burstCapture.sampleCount}/20)…"
+                                },
                                 style = MaterialTheme.typography.labelLarge
                             )
                         } else {
                             Icon(
                                 imageVector = Icons.Filled.MyLocation,
                                 contentDescription = null,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(18.dp)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = if (liveState.settings.almanacStandard == AlmanacStandard.IMCCE) {
-                                    "Viser & Log Sight"
+                                    "Viser & Log ($sightCount)"
                                 } else {
-                                    "Shoot & Log Sight"
+                                    "Shoot & Log ($sightCount)"
                                 },
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.Bold
@@ -670,6 +847,273 @@ fun SextantCameraScreen(
                 }
             }
         }
+    }
+
+    if (showAlignDialog) {
+        AlignOnTargetDialog(
+            liveState = liveState,
+            onDismiss = { showAlignDialog = false },
+            onConfirmAlign = { body, limb ->
+                showAlignDialog = false
+                onCalibrateOnTarget(body, limb)
+            },
+            onResetCalibration = {
+                showAlignDialog = false
+                onResetOpticalCalibration()
+            }
+        )
+    }
+
+    if (showCompassTipDialog) {
+        CompassCalibrationDialog(
+            liveState = liveState,
+            onDismiss = { showCompassTipDialog = false },
+            onOpenTargetAlign = {
+                showCompassTipDialog = false
+                showAlignDialog = true
+            }
+        )
+    }
+}
+
+@Composable
+private fun AlignOnTargetDialog(
+    liveState: LiveSextantUiState,
+    onDismiss: () -> Unit,
+    onConfirmAlign: (CelestialBody, ObservedLimb) -> Unit,
+    onResetCalibration: () -> Unit
+) {
+    val std = liveState.settings.almanacStandard
+    var chosenBody by remember { mutableStateOf(liveState.selectedBody) }
+    var chosenLimb by remember {
+        mutableStateOf(
+            if (liveState.selectedBody.hasDiskLimb) {
+                liveState.selectedLimb
+            } else {
+                ObservedLimb.CENTER
+            }
+        )
+    }
+    val alignBodies = remember {
+        listOf("MOON", "SUN", "POLARIS", "VENUS", "JUPITER", "SIRIUS", "VEGA", "ARCTURUS")
+            .map { AlmanacEngine.bodyById(it) }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Align Display to Target",
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Point the center crosshair directly at the real object in the sky, confirm target & limb below, then tap Lock Alignment.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Text(
+                    text = "1. Select Reference Body",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    alignBodies.forEach { body ->
+                        FilterChip(
+                            selected = chosenBody.id == body.id,
+                            onClick = {
+                                chosenBody = body
+                                chosenLimb = if (body.hasDiskLimb) {
+                                    if (chosenLimb == ObservedLimb.CENTER) ObservedLimb.LOWER else chosenLimb
+                                } else {
+                                    ObservedLimb.CENTER
+                                }
+                            },
+                            label = { Text(body.displayName(std), style = MaterialTheme.typography.labelMedium) },
+                            modifier = Modifier.testTag("align_body_${body.id.lowercase()}")
+                        )
+                    }
+                }
+
+                if (chosenBody.hasDiskLimb) {
+                    Text(
+                        text = "2. Select ${chosenBody.displayName(std)} Limb on Crosshair",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val limbOptions = listOf(
+                            ObservedLimb.LOWER to "LL (Bottom)",
+                            ObservedLimb.UPPER to "UL (Top)",
+                            ObservedLimb.CENTER to "Center"
+                        )
+                        limbOptions.forEach { (limb, caption) ->
+                            FilterChip(
+                                selected = chosenLimb == limb,
+                                onClick = { chosenLimb = limb },
+                                label = { Text(caption, style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("align_limb_${limb.code.lowercase()}")
+                            )
+                        }
+                    }
+                    Text(
+                        text = when (chosenLimb) {
+                            ObservedLimb.LOWER -> "Lower Limb (LL): tangent the bottom edge of the ${chosenBody.displayName(std)} disk to the crosshair."
+                            ObservedLimb.UPPER -> "Upper Limb (UL): tangent the top edge of the ${chosenBody.displayName(std)} disk to the crosshair."
+                            ObservedLimb.CENTER -> "Center: center the entire ${chosenBody.displayName(std)} disk inside the crosshair gap."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+
+                if (chosenBody.id == "SUN") {
+                    Text(
+                        text = "Safety: Use a solar filter or look only at your phone screen—never look directly at the Sun.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = "Current Offsets",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "IE %+.1f' • Compass %+.1f°",
+                                    liveState.settings.indexErrorArcMin,
+                                    liveState.settings.azimuthBiasDeg
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        TextButton(
+                            onClick = onResetCalibration,
+                            modifier = Modifier.testTag("align_reset_button")
+                        ) {
+                            Icon(Icons.Outlined.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Reset")
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirmAlign(chosenBody, chosenLimb) },
+                modifier = Modifier.testTag("align_confirm_button")
+            ) {
+                Text("Lock Alignment")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun CompassCalibrationDialog(
+    liveState: LiveSextantUiState,
+    onDismiss: () -> Unit,
+    onOpenTargetAlign: () -> Unit
+) {
+    val acc = liveState.sensor.compassAccuracy
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Compass & Sky Calibration") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Magnetic Sensor Status: ${acc.name}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (acc.needsFigureEight) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
+                )
+                Text(
+                    text = "1. Step away from cars, magnetic phone mounts, or steel railings and slowly wave your phone in a figure-8 pattern three times until status reads MED or HIGH.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    text = "2. Point the crosshairs at the Moon, Sun (selecting LL or UL), or a known bright star and tap Align Target to zero out both altitude index error and remaining compass offset.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onOpenTargetAlign) {
+                Text("Align on Target")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close")
+            }
+        }
+    )
+}
+
+private fun readBackCameraVerticalFovDeg(
+    context: Context,
+    viewWidthPx: Float,
+    viewHeightPx: Float
+): Double {
+    return try {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return 54.0
+        for (cameraId in manager.cameraIdList) {
+            val chars = manager.getCameraCharacteristics(cameraId)
+            val facing = chars.get(CameraCharacteristics.LENS_FACING)
+            if (facing == CameraCharacteristics.LENS_FACING_BACK) {
+                val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                val orientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                if (sensorSize != null && focalLengths != null && focalLengths.isNotEmpty()) {
+                    return BackCameraOrientationMath.computeVerticalFovDeg(
+                        sensorWidthMm = sensorSize.width,
+                        sensorHeightMm = sensorSize.height,
+                        focalLengthMm = focalLengths[0],
+                        sensorOrientationDeg = orientation,
+                        viewWidthPx = viewWidthPx,
+                        viewHeightPx = viewHeightPx
+                    )
+                }
+            }
+        }
+        54.0
+    } catch (_: Exception) {
+        54.0
     }
 }
 
@@ -696,7 +1140,7 @@ private fun DampingPresetChip(
     currentTau: Double,
     onSelect: (Double) -> Unit
 ) {
-    val active = kotlin.math.abs(currentTau - tauSec) < 0.25
+    val active = abs(currentTau - tauSec) < 0.25
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
