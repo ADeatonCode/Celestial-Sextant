@@ -20,8 +20,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
 /**
- * Authenticated Firestore repository for the navigator's celestial sight logbook.
- * Supports unlimited sights (20+ logbook capacity) scoped strictly under /users/{uid}/sights/{sightId}.
+ * Authenticated Firestore repository for the navigator's unlimited Fix Sessions
+ * (/users/{uid}/fixes/{fixId}) and celestial sight logbook (/users/{uid}/sights/{sightId}).
  */
 class SightRepository(
     private val db: FirebaseFirestore,
@@ -39,6 +39,134 @@ class SightRepository(
             throw IllegalStateException("User must be signed in with Google before accessing the sight logbook.")
         }
         return uid
+    }
+
+    private fun sanitizeFixId(raw: String): String {
+        val cleaned = raw.trim().take(128)
+        return if (cleaned.matches(VALID_FIX_ID_REGEX)) cleaned else ""
+    }
+
+    fun observeFixSessions(userId: String): Flow<List<FixSessionRecord>> = flow {
+        val uid = requireUserId()
+        check(uid == userId) { "Signed-in user mismatch for fix session observation." }
+        val path = "users/$uid/fixes"
+        emitAll(
+            db.collection("users")
+                .document(uid)
+                .collection("fixes")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        FixSessionRecord::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun createFixSession(session: FixSessionRecord): Result<String> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/fixes"
+        return try {
+            val uid = requireUserId()
+            val docRef = db.collection("users").document(uid).collection("fixes").document()
+            docPath = docRef.path
+
+            val sanitizedName = session.name.trim().take(80).ifBlank { "Celestial Fix" }
+            val sanitizedNotes = session.notes.trim().take(300)
+            val normCourse = ((session.trueCourseDeg % 360.0) + 360.0) % 360.0
+
+            // Exact 1:1 field match with firestore.rules (NO "id" field!)
+            val payload = mapOf(
+                "userId" to uid,
+                "name" to sanitizedName,
+                "runningFix" to session.runningFix,
+                "speedKnots" to session.speedKnots.coerceIn(0.0, 60.0),
+                "trueCourseDeg" to normCourse,
+                "assumedLatDeg" to session.assumedLatDeg.coerceIn(-90.0, 90.0),
+                "assumedLonDeg" to session.assumedLonDeg.coerceIn(-180.0, 180.0),
+                "notes" to sanitizedNotes,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            docRef.set(payload).await()
+            Result.success(docRef.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateFixSession(
+        fixId: String,
+        name: String,
+        runningFix: Boolean,
+        speedKnots: Double,
+        trueCourseDeg: Double,
+        assumedLatDeg: Double,
+        assumedLonDeg: Double,
+        notes: String
+    ): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/fixes/$fixId"
+        return try {
+            val uid = requireUserId()
+            require(fixId.isNotBlank()) { "Fix ID must not be blank" }
+            val docRef = db.collection("users").document(uid).collection("fixes").document(fixId)
+            docPath = docRef.path
+
+            val sanitizedName = name.trim().take(80).ifBlank { "Celestial Fix" }
+            val sanitizedNotes = notes.trim().take(300)
+            val normCourse = ((trueCourseDeg % 360.0) + 360.0) % 360.0
+
+            docRef.update(
+                mapOf(
+                    "name" to sanitizedName,
+                    "runningFix" to runningFix,
+                    "speedKnots" to speedKnots.coerceIn(0.0, 60.0),
+                    "trueCourseDeg" to normCourse,
+                    "assumedLatDeg" to assumedLatDeg.coerceIn(-90.0, 90.0),
+                    "assumedLonDeg" to assumedLonDeg.coerceIn(-180.0, 180.0),
+                    "notes" to sanitizedNotes,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteFixSession(fixId: String): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/fixes/$fixId"
+        return try {
+            val uid = requireUserId()
+            require(fixId.isNotBlank()) { "Fix ID must not be blank" }
+            val docRef = db.collection("users").document(uid).collection("fixes").document(fixId)
+            docPath = docRef.path
+            docRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
     }
 
     fun observeSights(userId: String): Flow<List<SightRecord>> = flow {
@@ -78,6 +206,7 @@ class SightRepository(
             val docRef = db.collection("users").document(uid).collection("sights").document()
             docPath = docRef.path
 
+            val sanitizedFixId = sanitizeFixId(sight.fixId)
             val sanitizedBodyId = sight.bodyId.trim().take(40).ifBlank { "SUN" }
             val sanitizedBodyName = sight.bodyName.trim().take(60).ifBlank { "Sun" }
             val sanitizedLimb = when (sight.limb.uppercase()) {
@@ -94,6 +223,7 @@ class SightRepository(
             // Exact 1:1 field match with firestore.rules (NO "id" field!)
             val payload = mapOf(
                 "userId" to uid,
+                "fixId" to sanitizedFixId,
                 "bodyId" to sanitizedBodyId,
                 "bodyName" to sanitizedBodyName,
                 "limb" to sanitizedLimb,
@@ -146,6 +276,28 @@ class SightRepository(
         }
     }
 
+    suspend fun assignSightToFix(sightId: String, fixId: String): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
+        return try {
+            val uid = requireUserId()
+            require(sightId.isNotBlank()) { "Sight ID must not be blank" }
+            val docRef = db.collection("users").document(uid).collection("sights").document(sightId)
+            docPath = docRef.path
+            docRef.update(
+                mapOf(
+                    "fixId" to sanitizeFixId(fixId),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun updateSightNotes(sightId: String, notes: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {
@@ -183,5 +335,9 @@ class SightRepository(
             handleFirestoreError(e, OperationType.DELETE, docPath)
             Result.failure(e)
         }
+    }
+
+    private companion object {
+        val VALID_FIX_ID_REGEX = Regex("^$|^[a-zA-Z0-9_\\-]+$")
     }
 }

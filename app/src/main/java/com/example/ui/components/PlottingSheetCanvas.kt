@@ -13,7 +13,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 import com.example.navigation.CelestialFixSolution
-import com.example.navigation.CelestialFixSolver
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -22,11 +21,12 @@ import kotlin.math.sin
 
 /**
  * Marine Universal Plotting Sheet visualizing:
- * - Dead Reckoning (DR) origin
- * - Azimuth vectors (Zn) & Marcq St-Hilaire Intercepts (Toward/Away)
- * - Perpendicular Lines of Position (LOPs) for every active sight
- * - Converged Celestial Latitude & Longitude Fix triangle
- * - Phone GPS reference ring (when available)
+ * - Assumed / Dead Reckoning (DR) origin (LAT_A, LON_A)
+ * - Azimuth vectors (AZM_n) & Farley advanced intercepts ((p1_n + p2_n) * 60 nm)
+ * - Perpendicular Lines of Position (LOPs) for every active sight (including running-fix advance)
+ * - Vessel True Course (TC) track arrow when Running Fix is active
+ * - Converged Farley Celestial Latitude & Longitude Fix triangle (LAT_I, LON_I)
+ * - Phone GPS reference cross (when available)
  */
 @Composable
 fun PlottingSheetCanvas(
@@ -47,7 +47,7 @@ fun PlottingSheetCanvas(
     Canvas(
         modifier = modifier
             .fillMaxWidth()
-            .height(220.dp)
+            .height(228.dp)
     ) {
         val cx = size.width / 2f
         val cy = size.height / 2f
@@ -90,7 +90,7 @@ fun PlottingSheetCanvas(
             maxNm = max(maxNm, max(abs(gEast), abs(gNorth)) * 1.45)
         }
         for (red in reductionsFromCenter) {
-            maxNm = max(maxNm, abs(red.interceptNm) * 1.8)
+            maxNm = max(maxNm, abs(red.effectiveInterceptNm) * 1.8)
         }
         val scaleNm = maxNm.coerceIn(10.0, 240.0)
         val pxPerNm = (radius / scaleNm).toFloat()
@@ -101,7 +101,7 @@ fun PlottingSheetCanvas(
                 y = (cy - northNm * pxPerNm).toFloat()
             )
 
-        // Draw DR reference mark (small circle with cross)
+        // Draw DR / Assumed Position reference mark (small circle)
         val drOffset = toPoint(drEastNm, drNorthNm)
         drawCircle(
             color = drColor,
@@ -110,17 +110,58 @@ fun PlottingSheetCanvas(
             style = Stroke(width = 1.5.dp.toPx())
         )
 
-        // Draw LOPs from DR for each active sight
+        // Draw LOPs (advanced for running fix via effectiveInterceptNm = (p1_n + p2_n) * 60)
         if (fix != null) {
+            // If Running Fix is active, draw vessel True Course (TC) track arrow entering the fix
+            if (fix.isRunningFix && fix.speedKnots > 0.0) {
+                val tcRad = fix.trueCourseDeg * (PI / 180.0)
+                val courseUx = sin(tcRad).toFloat()
+                val courseUy = -cos(tcRad).toFloat() // Screen Y is down
+                val trackLen = radius * 0.52f
+                val startPt = Offset(cx - courseUx * trackLen, cy - courseUy * trackLen)
+                val endPt = Offset(cx + courseUx * (trackLen * 0.45f), cy + courseUy * (trackLen * 0.45f))
+                drawLine(
+                    color = fixColor.copy(alpha = 0.55f),
+                    start = startPt,
+                    end = endPt,
+                    strokeWidth = 2.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f)),
+                    cap = StrokeCap.Round
+                )
+                // Arrowhead at track end
+                val headLen = 8.dp.toPx()
+                val leftAngle = tcRad + PI * 0.78
+                val rightAngle = tcRad - PI * 0.78
+                drawLine(
+                    color = fixColor.copy(alpha = 0.8f),
+                    start = endPt,
+                    end = Offset(
+                        endPt.x + (sin(leftAngle) * headLen).toFloat(),
+                        endPt.y - (cos(leftAngle) * headLen).toFloat()
+                    ),
+                    strokeWidth = 2.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = fixColor.copy(alpha = 0.8f),
+                    start = endPt,
+                    end = Offset(
+                        endPt.x + (sin(rightAngle) * headLen).toFloat(),
+                        endPt.y - (cos(rightAngle) * headLen).toFloat()
+                    ),
+                    strokeWidth = 2.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+            }
+
             for (item in fix.reductionsAtFix) {
-                val atDr = CelestialFixSolver.reduceSight(item.sight, centerLat, centerLon)
-                val znRad = atDr.trueAzimuthDeg * (PI / 180.0)
+                val znRad = item.trueAzimuthDeg * (PI / 180.0)
                 val ux = sin(znRad) // East component
                 val uy = cos(znRad) // North component
 
-                // Intercept point along azimuth from center
-                val ipEast = ux * atDr.interceptNm
-                val ipNorth = uy * atDr.interceptNm
+                // Advanced Intercept point along azimuth from fix center
+                val ipEast = ux * item.effectiveInterceptNm
+                val ipNorth = uy * item.effectiveInterceptNm
                 val ipPt = toPoint(ipEast, ipNorth)
 
                 // Dashed azimuth bearing line
@@ -167,7 +208,7 @@ fun PlottingSheetCanvas(
             )
         }
 
-        // Draw Phone GPS position diamond if available and within sheet range
+        // Draw Phone GPS position cross if available and within sheet range
         if (phoneLatDeg != null && phoneLonDeg != null) {
             val gEast = (phoneLonDeg - centerLon) * 60.0 * cosLat
             val gNorth = (phoneLatDeg - centerLat) * 60.0

@@ -17,25 +17,31 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.DriveFileMove
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.GpsFixed
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -58,8 +64,11 @@ import com.example.almanac.AlmanacEngine
 import com.example.almanac.AlmanacStandard
 import com.example.almanac.CelestialBody
 import com.example.almanac.ObservedLimb
+import com.example.data.FixSessionRecord
 import com.example.data.SightRecord
-import com.example.navigation.CelestialFixSolution
+import com.example.ui.components.FarleyMotionControlCard
+import com.example.ui.components.FarleyWorksheetCard
+import com.example.ui.components.FixSessionDialog
 import com.example.ui.components.PlottingSheetCanvas
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -75,13 +84,22 @@ import kotlin.math.sqrt
 fun FixAndLogScreen(
     liveState: LiveSextantUiState,
     sightsState: SightsUiState,
-    fixSolution: CelestialFixSolution?,
+    activeFixState: ActiveFixUiState,
+    onSelectFixSession: (String) -> Unit,
+    onCreateFixSession: (String, Boolean, Double, Double, Double, Double, String) -> Unit,
+    onUpdateFixSession: (String, String, Boolean, Double, Double, Double, Double, String) -> Unit,
+    onDeleteFixSession: (String) -> Unit,
+    onApplyActiveFixMotion: (Boolean, Double, Double, Double, Double) -> Unit,
+    onSyncActiveFixAssumedFromGps: () -> Unit,
     onToggleSightInFix: (SightRecord) -> Unit,
+    onAssignSightToFix: (String, String) -> Unit,
     onUpdateSightNotes: (String, String) -> Unit,
     onDeleteSight: (String) -> Unit,
-    onLogManualSight: (CelestialBody, ObservedLimb, Double, Double, String) -> Unit
+    onLogManualSight: (CelestialBody, ObservedLimb, Double, Double, String, Double) -> Unit
 ) {
     var showManualDialog by remember { mutableStateOf(false) }
+    var showNewFixDialog by remember { mutableStateOf(false) }
+    var editingFixSession by remember { mutableStateOf<FixSessionRecord?>(null) }
     var editingSight by remember { mutableStateOf<SightRecord?>(null) }
 
     val utcFmt = remember {
@@ -90,8 +108,9 @@ fun FixAndLogScreen(
         }
     }
 
-    val sightsList = (sightsState as? SightsUiState.Success)?.sights.orEmpty()
-    val activeCount = sightsList.count { it.includedInFix }
+    val fixSolution = activeFixState.fixSolution
+    val sightsInActiveFix = activeFixState.sightsInActiveFix
+    val activeCount = sightsInActiveFix.count { it.includedInFix }
 
     Box(
         modifier = Modifier
@@ -107,20 +126,21 @@ fun FixAndLogScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Header
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Celestial Fix & Logbook",
                             style = MaterialTheme.typography.headlineMedium,
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
-                            text = "Marcq St-Hilaire Lat/Lon • 20+ Sight Cloud Database",
+                            text = "Farley \"Teacup\" Fix • Unlimited Cloud Fixes & Sights",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.secondary
                         )
@@ -133,6 +153,90 @@ fun FixAndLogScreen(
                         Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Log", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+
+            // Unlimited Named Fix Sessions Selector Bar
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (activeFixState.sessions.isEmpty()) {
+                                "FIX SESSIONS (UNLIMITED)"
+                            } else {
+                                "FIX SESSIONS (${activeFixState.sessions.size} SAVED)"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        val currentSession = activeFixState.activeSession
+                        if (currentSession != null) {
+                            TextButton(
+                                onClick = { editingFixSession = currentSession },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.testTag("edit_active_fix_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Edit,
+                                    contentDescription = "Edit active fix session",
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Edit Fix", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        item(key = "new_fix_button") {
+                            AssistChip(
+                                onClick = { showNewFixDialog = true },
+                                label = { Text("New Fix") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Add,
+                                        contentDescription = "Create new fix session",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                modifier = Modifier.testTag("new_fix_session_button")
+                            )
+                        }
+
+                        items(activeFixState.sessions, key = { it.id }) { session ->
+                            val count = activeFixState.sightCountByFixId[session.id] ?: 0
+                            val runTag = if (session.runningFix && session.speedKnots > 0.0) " • Run" else ""
+                            FilterChip(
+                                selected = activeFixState.selectedFixId == session.id,
+                                onClick = { onSelectFixSession(session.id) },
+                                label = { Text("${session.name}$runTag ($count)") },
+                                modifier = Modifier.testTag("fix_chip_${session.id}")
+                            )
+                        }
+
+                        if (activeFixState.sessions.isEmpty() || activeFixState.unassignedSightCount > 0) {
+                            item(key = "unassigned_fix_chip") {
+                                val label = if (activeFixState.sessions.isEmpty()) {
+                                    "Default Fix (${activeFixState.unassignedSightCount})"
+                                } else {
+                                    "Unassigned (${activeFixState.unassignedSightCount})"
+                                }
+                                FilterChip(
+                                    selected = activeFixState.selectedFixId.isBlank(),
+                                    onClick = { onSelectFixSession("") },
+                                    label = { Text(label) },
+                                    modifier = Modifier.testTag("fix_chip_unassigned")
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -159,11 +263,30 @@ fun FixAndLogScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = fixSolution?.methodLabel ?: "Awaiting Sights for Fix",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = fixSolution?.methodLabel ?: "Awaiting Sights for Fix",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                val sessionName = activeFixState.activeSession?.name ?: "Default Fix"
+                                val modeInfo = if (activeFixState.runningFix && activeFixState.speedKnots > 0.0) {
+                                    String.format(
+                                        Locale.US,
+                                        "%s • Running %.1f kt @ %05.1f°T",
+                                        sessionName,
+                                        activeFixState.speedKnots,
+                                        activeFixState.trueCourseDeg
+                                    )
+                                } else {
+                                    "$sessionName • Stationary"
+                                }
+                                Text(
+                                    text = modeInfo,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                             Text(
                                 text = "$activeCount active LOP${if (activeCount == 1) "" else "s"}",
                                 style = MaterialTheme.typography.labelSmall,
@@ -178,7 +301,7 @@ fun FixAndLogScreen(
                             ) {
                                 Column {
                                     Text(
-                                        text = "CALCULATED LATITUDE",
+                                        text = "IMPROVED LATITUDE (LAT_I)",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -195,7 +318,7 @@ fun FixAndLogScreen(
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
                                     Text(
-                                        text = "CALCULATED LONGITUDE",
+                                        text = "IMPROVED LONGITUDE (LON_I)",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -238,15 +361,15 @@ fun FixAndLogScreen(
                             }
                         } else {
                             Text(
-                                text = "Shoot 1 sight for a Line of Position (or Polaris latitude), or shoot 2+ bodies (e.g., Sun & Moon or two stars) to intersect a complete Latitude & Longitude fix.",
+                                text = "Shoot 1 sight for a Line of Position (or Polaris latitude), or shoot 2–6+ bodies (stationary or while running) to solve Latitude & Longitude with Farley's equations.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
 
                         PlottingSheetCanvas(
-                            drLatDeg = liveState.settings.drLatDeg,
-                            drLonDeg = liveState.settings.drLonDeg,
+                            drLatDeg = activeFixState.assumedLatDeg,
+                            drLonDeg = activeFixState.assumedLonDeg,
                             fix = fixSolution,
                             phoneLatDeg = if (liveState.phoneLocation.available) liveState.phoneLocation.latitude else null,
                             phoneLonDeg = if (liveState.phoneLocation.available) liveState.phoneLocation.longitude else null
@@ -257,11 +380,32 @@ fun FixAndLogScreen(
                             horizontalArrangement = Arrangement.SpaceEvenly
                         ) {
                             LegendDot("LOP", MaterialTheme.colorScheme.primary)
-                            LegendDot("Celestial Fix △", MaterialTheme.colorScheme.secondary)
-                            LegendDot("Phone GPS +", MaterialTheme.colorScheme.tertiary)
-                            LegendDot("DR ○", MaterialTheme.colorScheme.onSurfaceVariant)
+                            LegendDot("Fix △", MaterialTheme.colorScheme.secondary)
+                            LegendDot("GPS +", MaterialTheme.colorScheme.tertiary)
+                            LegendDot("AP ○", MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
+                }
+            }
+
+            // Stationary / Running Fix Controls + Assumed Position (LAT_A, LON_A)
+            item {
+                FarleyMotionControlCard(
+                    runningFix = activeFixState.runningFix,
+                    speedKnots = activeFixState.speedKnots,
+                    trueCourseDeg = activeFixState.trueCourseDeg,
+                    assumedLatDeg = activeFixState.assumedLatDeg,
+                    assumedLonDeg = activeFixState.assumedLonDeg,
+                    phoneGpsAvailable = liveState.phoneLocation.available,
+                    onApplyMotion = onApplyActiveFixMotion,
+                    onUseGpsForAssumed = onSyncActiveFixAssumedFromGps
+                )
+            }
+
+            // Collapsible Farley "Celestial Navigation in a Teacup" (p. 69) Equations Worksheet
+            if (fixSolution != null) {
+                item {
+                    FarleyWorksheetCard(fixSolution = fixSolution)
                 }
             }
 
@@ -288,13 +432,13 @@ fun FixAndLogScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = "Sight Database (${sightsList.size} logged)",
+                                text = "Sights in Fix (${sightsInActiveFix.size})",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }
                         Text(
-                            text = "20+ Sights Ready",
+                            text = "${activeFixState.totalSightCount} total • Unlimited",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.secondary
                         )
@@ -335,7 +479,7 @@ fun FixAndLogScreen(
                 }
 
                 is SightsUiState.Success -> {
-                    if (sightsState.sights.isEmpty()) {
+                    if (sightsInActiveFix.isEmpty()) {
                         item {
                             Surface(
                                 color = MaterialTheme.colorScheme.surface,
@@ -360,12 +504,12 @@ fun FixAndLogScreen(
                                         modifier = Modifier.size(36.dp)
                                     )
                                     Text(
-                                        text = "No Sights Recorded Yet",
+                                        text = "No Sights in This Fix Yet",
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        text = "Use the Camera Sextant tab to shoot dampened sights, or tap Log above. Each entry records body, Alt (Hs/Ho), Az, Almanac GHA/Dec, and your phone's GPS Lat & Lon.",
+                                        text = "Shoot dampened sights from the Sextant tab or tap Log above — new sights are automatically saved to this active Fix Session.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -373,11 +517,16 @@ fun FixAndLogScreen(
                             }
                         }
                     } else {
-                        items(sightsState.sights, key = { it.id.ifBlank { it.observedAtEpochMs.toString() } }) { sight ->
+                        items(
+                            sightsInActiveFix,
+                            key = { it.id.ifBlank { it.observedAtEpochMs.toString() } }
+                        ) { sight ->
                             SightRecordCard(
                                 sight = sight,
                                 formattedTime = utcFmt.format(Date(sight.observedAtEpochMs)),
+                                availableSessions = activeFixState.sessions,
                                 onToggleInFix = { onToggleSightInFix(sight) },
+                                onAssignToFix = { targetFixId -> onAssignSightToFix(sight.id, targetFixId) },
                                 onEditNotes = { editingSight = sight },
                                 onDelete = { onDeleteSight(sight.id) }
                             )
@@ -390,15 +539,59 @@ fun FixAndLogScreen(
         }
     }
 
+    if (showNewFixDialog) {
+        val nextNum = activeFixState.sessions.size + 1
+        val defaultLat = if (liveState.phoneLocation.available) {
+            liveState.phoneLocation.latitude
+        } else {
+            liveState.settings.drLatDeg
+        }
+        val defaultLon = if (liveState.phoneLocation.available) {
+            liveState.phoneLocation.longitude
+        } else {
+            liveState.settings.drLonDeg
+        }
+        FixSessionDialog(
+            existingSession = null,
+            defaultName = "Fix #$nextNum",
+            defaultLatDeg = defaultLat,
+            defaultLonDeg = defaultLon,
+            onDismiss = { showNewFixDialog = false },
+            onSave = { name, running, spd, crs, lat, lon, notes ->
+                onCreateFixSession(name, running, spd, crs, lat, lon, notes)
+                showNewFixDialog = false
+            }
+        )
+    }
+
+    val sessionToEdit = editingFixSession
+    if (sessionToEdit != null) {
+        FixSessionDialog(
+            existingSession = sessionToEdit,
+            defaultName = sessionToEdit.name,
+            defaultLatDeg = sessionToEdit.assumedLatDeg,
+            defaultLonDeg = sessionToEdit.assumedLonDeg,
+            onDismiss = { editingFixSession = null },
+            onDelete = {
+                onDeleteFixSession(sessionToEdit.id)
+                editingFixSession = null
+            },
+            onSave = { name, running, spd, crs, lat, lon, notes ->
+                onUpdateFixSession(sessionToEdit.id, name, running, spd, crs, lat, lon, notes)
+                editingFixSession = null
+            }
+        )
+    }
+
     if (showManualDialog) {
         ManualSightDialog(
             standard = liveState.settings.almanacStandard,
             defaultBody = liveState.selectedBody,
             defaultAlt = liveState.altitudeCorrection.sextantAltDeg,
-            defaultAz = liveState.sensor.azimuthDeg,
+            defaultAz = liveState.calibratedDampedAzimuthDeg,
             onDismiss = { showManualDialog = false },
-            onSave = { body, limb, alt, az, notes ->
-                onLogManualSight(body, limb, alt, az, notes)
+            onSave = { body, limb, alt, az, notes, minsAgo ->
+                onLogManualSight(body, limb, alt, az, notes, minsAgo)
                 showManualDialog = false
             }
         )
@@ -421,10 +614,14 @@ fun FixAndLogScreen(
 private fun SightRecordCard(
     sight: SightRecord,
     formattedTime: String,
+    availableSessions: List<FixSessionRecord>,
     onToggleInFix: () -> Unit,
+    onAssignToFix: (String) -> Unit,
     onEditNotes: () -> Unit,
     onDelete: () -> Unit
 ) {
+    var moveMenuExpanded by remember { mutableStateOf(false) }
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(14.dp),
@@ -452,7 +649,8 @@ private fun SightRecordCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
                     Checkbox(
                         checked = sight.includedInFix,
@@ -490,6 +688,49 @@ private fun SightRecordCard(
                 }
 
                 Row {
+                    if (availableSessions.isNotEmpty()) {
+                        Box {
+                            IconButton(
+                                onClick = { moveMenuExpanded = true },
+                                modifier = Modifier.testTag("move_sight_${sight.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DriveFileMove,
+                                    contentDescription = "Move sight to another fix",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = moveMenuExpanded,
+                                onDismissRequest = { moveMenuExpanded = false }
+                            ) {
+                                availableSessions.forEach { session ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (sight.fixId == session.id) "✓ ${session.name}" else session.name
+                                            )
+                                        },
+                                        onClick = {
+                                            onAssignToFix(session.id)
+                                            moveMenuExpanded = false
+                                        }
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (sight.fixId.isBlank()) "✓ Unassigned" else "Unassigned"
+                                        )
+                                    },
+                                    onClick = {
+                                        onAssignToFix("")
+                                        moveMenuExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
                     IconButton(onClick = onEditNotes) {
                         Icon(
                             imageVector = Icons.Outlined.EditNote,
@@ -606,12 +847,13 @@ private fun ManualSightDialog(
     defaultAlt: Double,
     defaultAz: Double,
     onDismiss: () -> Unit,
-    onSave: (CelestialBody, ObservedLimb, Double, Double, String) -> Unit
+    onSave: (CelestialBody, ObservedLimb, Double, Double, String, Double) -> Unit
 ) {
     var selectedBody by remember { mutableStateOf(defaultBody) }
     var expanded by remember { mutableStateOf(false) }
     var altText by remember { mutableStateOf(String.format(Locale.US, "%.2f", defaultAlt.coerceIn(0.0, 89.0))) }
     var azText by remember { mutableStateOf(String.format(Locale.US, "%.1f", defaultAz)) }
+    var minsAgoText by remember { mutableStateOf("0") }
     var notes by remember { mutableStateOf("") }
 
     AlertDialog(
@@ -665,6 +907,14 @@ private fun ManualSightDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
+                    value = minsAgoText,
+                    onValueChange = { minsAgoText = it },
+                    label = { Text("Minutes Ago (0 = Now, for Running Fix)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
                     value = notes,
                     onValueChange = { notes = it.take(200) },
                     label = { Text("Observation Notes (optional)") },
@@ -678,8 +928,9 @@ private fun ManualSightDialog(
                 onClick = {
                     val alt = altText.toDoubleOrNull()?.coerceIn(0.0, 90.0) ?: 0.0
                     val az = azText.toDoubleOrNull() ?: 0.0
+                    val minsAgo = minsAgoText.toDoubleOrNull()?.coerceIn(0.0, 1440.0) ?: 0.0
                     val limb = if (selectedBody.hasDiskLimb) ObservedLimb.LOWER else ObservedLimb.CENTER
-                    onSave(selectedBody, limb, alt, az, notes)
+                    onSave(selectedBody, limb, alt, az, notes, minsAgo)
                 },
                 modifier = Modifier.testTag("confirm_manual_sight_button")
             ) {

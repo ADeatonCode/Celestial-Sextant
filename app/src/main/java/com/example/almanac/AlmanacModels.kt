@@ -73,7 +73,11 @@ data class CelestialBody(
     val hasDiskLimb: Boolean = false,
     val magnitude: Double = 0.0,
     val j2000RaDeg: Double = 0.0,
-    val j2000DecDeg: Double = 0.0
+    val j2000DecDeg: Double = 0.0,
+    val almanacNumber: Int? = null,
+    val bayerName: String = "",
+    val pmRaArcSecPerYr: Double = 0.0,
+    val pmDecArcSecPerYr: Double = 0.0
 ) {
     fun displayName(standard: AlmanacStandard): String =
         if (standard == AlmanacStandard.IMCCE) frenchName else englishName

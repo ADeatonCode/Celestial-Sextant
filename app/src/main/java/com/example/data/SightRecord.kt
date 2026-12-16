@@ -19,6 +19,7 @@ import com.google.firebase.firestore.ServerTimestamp
 data class SightRecord(
     @DocumentId val id: String = "",
     val userId: String = "",
+    val fixId: String = "",
     val bodyId: String = "SUN",
     val bodyName: String = "Sun",
     val limb: String = "LOWER",

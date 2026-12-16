@@ -3,6 +3,7 @@ package com.example.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
@@ -59,6 +61,7 @@ fun AlmanacScreen(
     val standard = liveState.settings.almanacStandard
     var query by remember { mutableStateOf("") }
     var categoryFilter by remember { mutableStateOf<BodyCategory?>(null) }
+    var aboveHorizonOnly by remember { mutableStateOf(false) }
 
     val utcDateFormatter = remember {
         SimpleDateFormat("yyyy-MM-dd  HH:mm:ss", Locale.US).apply {
@@ -73,13 +76,21 @@ fun AlmanacScreen(
     val refLat = if (liveState.phoneLocation.available) liveState.phoneLocation.latitude else liveState.settings.drLatDeg
     val refLon = if (liveState.phoneLocation.available) liveState.phoneLocation.longitude else liveState.settings.drLonDeg
 
-    val filteredBodies = remember(query, categoryFilter, standard) {
+    val aboveHorizonIds = remember(liveState.skyOverlayBodies) {
+        liveState.skyOverlayBodies.filter { it.hcDeg > 0.0 }.map { it.id }.toSet()
+    }
+
+    val filteredBodies = remember(query, categoryFilter, aboveHorizonOnly, aboveHorizonIds, standard) {
+        val cleanQuery = query.trim().removePrefix("#")
         AlmanacEngine.catalog.filter { body ->
             val matchesCat = categoryFilter == null || body.category == categoryFilter
-            val matchesQuery = query.isBlank() ||
-                body.englishName.contains(query, ignoreCase = true) ||
-                body.frenchName.contains(query, ignoreCase = true)
-            matchesCat && matchesQuery
+            val matchesHoriz = !aboveHorizonOnly || body.id in aboveHorizonIds
+            val matchesQuery = cleanQuery.isBlank() ||
+                body.englishName.contains(cleanQuery, ignoreCase = true) ||
+                body.frenchName.contains(cleanQuery, ignoreCase = true) ||
+                body.bayerName.contains(cleanQuery, ignoreCase = true) ||
+                (body.almanacNumber != null && body.almanacNumber.toString() == cleanQuery)
+            matchesCat && matchesHoriz && matchesQuery
         }
     }
 
@@ -199,13 +210,24 @@ fun AlmanacScreen(
                         onValueChange = { query = it },
                         singleLine = true,
                         leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
-                        placeholder = { Text("Search Sun, Moon, planets, or stars…") },
+                        placeholder = { Text("Search Sun, Moon, planets, or 57 stars (#1–#57)…") },
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("almanac_search_input")
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = aboveHorizonOnly,
+                            onClick = { aboveHorizonOnly = !aboveHorizonOnly },
+                            label = { Text("Visible (${aboveHorizonIds.size})") },
+                            modifier = Modifier.testTag("almanac_filter_visible")
+                        )
                         FilterChip(
                             selected = categoryFilter == null,
                             onClick = { categoryFilter = null },
@@ -214,12 +236,12 @@ fun AlmanacScreen(
                         FilterChip(
                             selected = categoryFilter == BodyCategory.SOLAR_SYSTEM,
                             onClick = { categoryFilter = BodyCategory.SOLAR_SYSTEM },
-                            label = { Text("Solar System") }
+                            label = { Text("Sun/Moon/Planets (6)") }
                         )
                         FilterChip(
                             selected = categoryFilter == BodyCategory.NAVIGATIONAL_STAR,
                             onClick = { categoryFilter = BodyCategory.NAVIGATIONAL_STAR },
-                            label = { Text("Navigational Stars") }
+                            label = { Text("57 Stars + Polaris") }
                         )
                     }
                 }
@@ -265,13 +287,21 @@ fun AlmanacScreen(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
+                                val starPrefix = body.almanacNumber?.let { "#$it " } ?: ""
                                 Text(
-                                    text = body.displayName(standard),
+                                    text = "$starPrefix${body.displayName(standard)}",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
+                                if (body.bayerName.isNotBlank()) {
+                                    Text(
+                                        text = body.bayerName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                                 if (isSelected) {
                                     Icon(
                                         imageVector = Icons.Outlined.CheckCircle,

@@ -55,6 +55,7 @@ import com.example.R
 
 @Composable
 fun AuthScreen(
+    allowAutoSignIn: Boolean = true,
     onAuthSuccess: () -> Unit
 ) {
     val context = LocalContext.current
@@ -62,10 +63,15 @@ fun AuthScreen(
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
     var isLoading by remember { mutableStateOf(false) }
-    var isAutoChecking by remember { mutableStateOf(true) }
+    var isAutoChecking by remember { mutableStateOf(allowAutoSignIn) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(allowAutoSignIn) {
+        if (!allowAutoSignIn) {
+            isAutoChecking = false
+            return@LaunchedEffect
+        }
+        isAutoChecking = true
         attemptAutoSignIn(
             context = context,
             credentialManager = credentialManager,

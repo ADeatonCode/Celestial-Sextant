@@ -1,13 +1,78 @@
 {
   "entities": {
-    "SightRecord": {
-      "title": "SightRecord",
-      "description": "A recorded celestial sextant observation including celestial body, altitude, azimuth, almanac ephemeris, and phone GPS latitude/longitude at the time of sight.",
+    "FixSessionRecord": {
+      "title": "FixSessionRecord",
+      "description": "A named celestial navigation fix session supporting stationary or running fixes (Farley Teacup equations) with vessel speed, true course, and assumed position.",
       "type": "object",
       "properties": {
         "userId": {
           "type": "string",
           "description": "Authenticated owner UID"
+        },
+        "name": {
+          "type": "string",
+          "description": "Navigator-assigned label for this fix session (e.g., Morning Sun Run, Evening Stars)"
+        },
+        "runningFix": {
+          "type": "boolean",
+          "description": "True for a running fix advancing LOPs along vessel course and speed; false for a stationary fix"
+        },
+        "speedKnots": {
+          "type": "number",
+          "description": "Vessel speed over ground in knots (0 to 60) used for running-fix Roffset_n advancement"
+        },
+        "trueCourseDeg": {
+          "type": "number",
+          "description": "Vessel true course (TC) in degrees from true north (0 to 360)"
+        },
+        "assumedLatDeg": {
+          "type": "number",
+          "description": "Assumed position latitude LAT_A in decimal degrees (-90 to 90)"
+        },
+        "assumedLonDeg": {
+          "type": "number",
+          "description": "Assumed position longitude LON_A in decimal degrees (-180 to 180, East positive)"
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional navigator notes for this fix session"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when fix session was created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when fix session was last updated"
+        }
+      },
+      "required": [
+        "userId",
+        "name",
+        "runningFix",
+        "speedKnots",
+        "trueCourseDeg",
+        "assumedLatDeg",
+        "assumedLonDeg",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SightRecord": {
+      "title": "SightRecord",
+      "description": "A recorded celestial sextant observation including celestial body, altitude, azimuth, almanac ephemeris, optional fix session link, and phone GPS latitude/longitude at the time of sight.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID"
+        },
+        "fixId": {
+          "type": "string",
+          "description": "Optional FixSessionRecord document ID grouping this sight into a named fix session (empty string for unassigned)"
         },
         "bodyId": {
           "type": "string",
@@ -73,7 +138,7 @@
         },
         "includedInFix": {
           "type": "boolean",
-          "description": "Whether this sight is included in the active Marcq St-Hilaire celestial fix calculation"
+          "description": "Whether this sight is included in the active Farley / Marcq St-Hilaire celestial fix calculation"
         },
         "notes": {
           "type": "string",
@@ -115,11 +180,17 @@
     }
   },
   "firestore": {
+    "/users/{userId}/fixes/{fixId}": {
+      "schema": {
+        "$ref": "#/entities/FixSessionRecord"
+      },
+      "description": "Per-user unlimited named celestial fix sessions storing stationary/running fix parameters (speed, true course, assumed position)."
+    },
     "/users/{userId}/sights/{sightId}": {
       "schema": {
         "$ref": "#/entities/SightRecord"
       },
-      "description": "Per-user celestial sextant sight logbook storing body, altitude, azimuth, almanac ephemeris, and phone GPS lat/lon at sight time."
+      "description": "Per-user celestial sextant sight logbook storing body, altitude, azimuth, almanac ephemeris, optional fixId link, and phone GPS lat/lon at sight time."
     }
   }
 }

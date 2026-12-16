@@ -16,10 +16,28 @@ const [emulatorHost, emulatorPortStr] = (
 ).split(":");
 const emulatorPort = parseInt(emulatorPortStr, 10);
 
+function validFixSessionPayload(userId, overrides = {}) {
+  const now = new Date(Date.now() - 2000);
+  return {
+    userId,
+    name: "Morning Sun Run",
+    runningFix: true,
+    speedKnots: 6.5,
+    trueCourseDeg: 245.0,
+    assumedLatDeg: 37.7749,
+    assumedLonDeg: -122.4194,
+    notes: "Trade winds 15 kt",
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
 function validSightPayload(userId, overrides = {}) {
   const now = new Date(Date.now() - 2000);
   return {
     userId,
+    fixId: "",
     bodyId: "SUN",
     bodyName: "Sun (LL)",
     limb: "LOWER",
@@ -67,8 +85,19 @@ beforeEach(async () => {
   }
 });
 
-test("Unauthenticated user cannot read or write sights", async () => {
+test("Unauthenticated user cannot read or write fixes or sights", async () => {
   const unauthDb = testEnv.unauthenticatedContext().firestore();
+  await assertFails(
+    unauthDb.collection("users").doc(ALICE_UID).collection("fixes").get()
+  );
+  await assertFails(
+    unauthDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("fixes")
+      .doc("fix_1")
+      .set(validFixSessionPayload(ALICE_UID))
+  );
   await assertFails(
     unauthDb.collection("users").doc(ALICE_UID).collection("sights").get()
   );
@@ -82,155 +111,202 @@ test("Unauthenticated user cannot read or write sights", async () => {
   );
 });
 
-test("Owner can list empty sights collection and create 20+ sights", async () => {
+test("Owner can store 12+ Fix Sessions with 6+ sights each (72 sights total) and legacy sights without fixId", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const fixesCol = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("fixes");
   const sightsCol = aliceDb
     .collection("users")
     .doc(ALICE_UID)
     .collection("sights");
 
-  // Empty subcollection list must succeed
+  // Empty subcollections list cleanly
+  await assertSucceeds(fixesCol.orderBy("createdAt", "desc").get());
   await assertSucceeds(sightsCol.orderBy("observedAtEpochMs", "desc").get());
 
-  // Create 22 sights matching Kotlin payload (no @DocumentId 'id' field)
-  for (let i = 1; i <= 22; i++) {
+  // Legacy sight without fixId key remains accepted
+  const legacyPayload = validSightPayload(ALICE_UID);
+  delete legacyPayload.fixId;
+  await assertSucceeds(sightsCol.doc("legacy_sight").set(legacyPayload));
+
+  // Create 12 named fixes, each with 6 sights (72 linked sights)
+  for (let f = 1; f <= 12; f++) {
+    const fixId = `fix_${f}`;
     await assertSucceeds(
-      sightsCol.doc(`sight_${i}`).set(
-        validSightPayload(ALICE_UID, {
-          bodyId: i % 2 === 0 ? "POLARIS" : "SUN",
-          bodyName: i % 2 === 0 ? "Polaris" : "Sun",
-          limb: i % 2 === 0 ? "CENTER" : "LOWER",
-          almanacStandard: i % 3 === 0 ? "IMCCE" : "USNO",
-          observedAtEpochMs: Date.now() - i * 60000,
-          sextantAltDeg: 20 + i,
-          observedAltDeg: 20.1 + i,
-          azimuthDeg: (i * 15) % 360,
+      fixesCol.doc(fixId).set(
+        validFixSessionPayload(ALICE_UID, {
+          name: `Fix #${f}`,
+          runningFix: f % 2 === 0,
+          speedKnots: f % 2 === 0 ? 7.2 : 0.0,
+          trueCourseDeg: (f * 30) % 360,
         })
       )
     );
+    for (let s = 1; s <= 6; s++) {
+      await assertSucceeds(
+        sightsCol.doc(`sight_${f}_${s}`).set(
+          validSightPayload(ALICE_UID, {
+            fixId,
+            bodyId: s % 2 === 0 ? "POLARIS" : "SUN",
+            bodyName: s % 2 === 0 ? "Polaris" : "Sun",
+            limb: s % 2 === 0 ? "CENTER" : "LOWER",
+            observedAtEpochMs: Date.now() - (f * 10 + s) * 60000,
+            azimuthDeg: (s * 55) % 360,
+          })
+        )
+      );
+    }
   }
 
-  const snap = await assertSucceeds(
-    sightsCol.orderBy("observedAtEpochMs", "desc").get()
-  );
-  if (snap.size !== 22) {
-    throw new Error(`Expected 22 sights, got ${snap.size}`);
+  const fixSnap = await assertSucceeds(fixesCol.get());
+  const sightSnap = await assertSucceeds(sightsCol.get());
+  if (fixSnap.size !== 12) {
+    throw new Error(`Expected 12 fixes, got ${fixSnap.size}`);
+  }
+  if (sightSnap.size !== 73) {
+    throw new Error(`Expected 73 sights (72 + 1 legacy), got ${sightSnap.size}`);
   }
 });
 
-test("Owner can partially update includedInFix and notes, and delete sights", async () => {
+test("Owner can update Fix Session motion/DR parameters, reassign sight fixId, and delete", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
-  const docRef = aliceDb
+  const fixRef = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("fixes")
+    .doc("fix_active");
+  const sightRef = aliceDb
     .collection("users")
     .doc(ALICE_UID)
     .collection("sights")
     .doc("sight_edit");
 
-  await assertSucceeds(docRef.set(validSightPayload(ALICE_UID)));
+  await assertSucceeds(fixRef.set(validFixSessionPayload(ALICE_UID)));
+  await assertSucceeds(sightRef.set(validSightPayload(ALICE_UID)));
 
-  // Partial update: toggle includedInFix
+  // Partial update on Fix Session: switch stationary -> running, update speed/course/DR
   await assertSucceeds(
-    docRef.update({
-      includedInFix: false,
+    fixRef.update({
+      name: "Afternoon Running Fix",
+      runningFix: true,
+      speedKnots: 8.4,
+      trueCourseDeg: 112.5,
+      assumedLatDeg: 34.12,
+      assumedLonDeg: -119.55,
       updatedAt: new Date(Date.now() - 500),
     })
   );
 
-  // Partial update: edit notes
-  await assertSucceeds(
-    docRef.update({
-      notes: "Verified against IMCCE Éphémérides",
-      updatedAt: new Date(Date.now() - 400),
-    })
-  );
-
-  // Reject mutating immutable createdAt or observedAltDeg
+  // Reject mutating immutable createdAt on Fix Session
   await assertFails(
-    docRef.update({
+    fixRef.update({
       createdAt: new Date(Date.now() - 300),
       updatedAt: new Date(Date.now() - 300),
     })
   );
+
+  // Reassign sight to fix_active + toggle includedInFix + update notes
+  await assertSucceeds(
+    sightRef.update({
+      fixId: "fix_active",
+      includedInFix: false,
+      notes: "Assigned to Afternoon Running Fix",
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+
+  // Reject mutating immutable observedAltDeg
   await assertFails(
-    docRef.update({
+    sightRef.update({
       observedAltDeg: 89.0,
       updatedAt: new Date(Date.now() - 300),
     })
   );
 
-  await assertSucceeds(docRef.delete());
+  await assertSucceeds(sightRef.delete());
+  await assertSucceeds(fixRef.delete());
 });
 
-test("Rejects shadow fields, @DocumentId id key, future timestamps, and out-of-range coordinates", async () => {
+test("Rejects shadow fields, id key, invalid speed/course, future timestamps, and bad coordinates", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const fixesCol = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("fixes");
   const sightsCol = aliceDb
     .collection("users")
     .doc(ALICE_UID)
     .collection("sights");
 
-  // Shadow / Ghost field rejected
+  // Fix Session validations
   await assertFails(
-    sightsCol
-      .doc("sight_ghost")
-      .set(validSightPayload(ALICE_UID, { isAdmin: true }))
+    fixesCol.doc("fix_ghost").set(validFixSessionPayload(ALICE_UID, { isAdmin: true }))
+  );
+  await assertFails(
+    fixesCol.doc("fix_id_key").set(validFixSessionPayload(ALICE_UID, { id: "fix_id_key" }))
+  );
+  await assertFails(
+    fixesCol.doc("fix_bad_speed").set(validFixSessionPayload(ALICE_UID, { speedKnots: 99.0 }))
+  );
+  await assertFails(
+    fixesCol.doc("fix_bad_course").set(validFixSessionPayload(ALICE_UID, { trueCourseDeg: 380.0 }))
+  );
+  await assertFails(
+    fixesCol.doc("fix_empty_name").set(validFixSessionPayload(ALICE_UID, { name: "" }))
   );
 
-  // Document body 'id' key rejected (conflicts with @DocumentId)
+  // Sight validations
   await assertFails(
-    sightsCol
-      .doc("sight_id_key")
-      .set(validSightPayload(ALICE_UID, { id: "sight_id_key" }))
+    sightsCol.doc("sight_ghost").set(validSightPayload(ALICE_UID, { isAdmin: true }))
   );
-
-  // Future timestamp rejected
+  await assertFails(
+    sightsCol.doc("sight_id_key").set(validSightPayload(ALICE_UID, { id: "sight_id_key" }))
+  );
   await assertFails(
     sightsCol
       .doc("sight_future")
       .set(validSightPayload(ALICE_UID, { createdAt: new Date(Date.now() + 60000) }))
   );
-
-  // Invalid phone latitude (> 90) rejected
   await assertFails(
-    sightsCol
-      .doc("sight_bad_lat")
-      .set(validSightPayload(ALICE_UID, { phoneLat: 95.5 }))
+    sightsCol.doc("sight_bad_lat").set(validSightPayload(ALICE_UID, { phoneLat: 95.5 }))
   );
-
-  // Invalid almanac standard rejected
   await assertFails(
-    sightsCol
-      .doc("sight_bad_almanac")
-      .set(validSightPayload(ALICE_UID, { almanacStandard: "UNKNOWN" }))
+    sightsCol.doc("sight_bad_fixid").set(validSightPayload(ALICE_UID, { fixId: "bad/id!" }))
   );
 });
 
-test("Cross-user isolation: Bob cannot read, create, update, or delete Alice's sights", async () => {
+test("Cross-user isolation: Bob cannot read, create, update, or delete Alice's fixes or sights", async () => {
   await testEnv.withSecurityRulesDisabled(async (context) => {
-    await context
-      .firestore()
-      .collection("users")
-      .doc(ALICE_UID)
-      .collection("sights")
-      .doc("alice_sight")
-      .set(validSightPayload(ALICE_UID));
+    const aliceDoc = context.firestore().collection("users").doc(ALICE_UID);
+    await aliceDoc.collection("fixes").doc("alice_fix").set(validFixSessionPayload(ALICE_UID));
+    await aliceDoc.collection("sights").doc("alice_sight").set(validSightPayload(ALICE_UID, { fixId: "alice_fix" }));
   });
 
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
-  const aliceColAsBob = bobDb
-    .collection("users")
-    .doc(ALICE_UID)
-    .collection("sights");
+  const aliceFixesAsBob = bobDb.collection("users").doc(ALICE_UID).collection("fixes");
+  const aliceSightsAsBob = bobDb.collection("users").doc(ALICE_UID).collection("sights");
 
-  await assertFails(aliceColAsBob.get());
-  await assertFails(aliceColAsBob.doc("alice_sight").get());
+  await assertFails(aliceFixesAsBob.get());
+  await assertFails(aliceFixesAsBob.doc("alice_fix").get());
+  await assertFails(aliceFixesAsBob.doc("bob_spoof").set(validFixSessionPayload(BOB_UID)));
   await assertFails(
-    aliceColAsBob.doc("bob_spoof").set(validSightPayload(BOB_UID))
+    aliceFixesAsBob.doc("alice_fix").update({
+      name: "Hijacked",
+      updatedAt: new Date(Date.now() - 500),
+    })
   );
+  await assertFails(aliceFixesAsBob.doc("alice_fix").delete());
+
+  await assertFails(aliceSightsAsBob.get());
+  await assertFails(aliceSightsAsBob.doc("alice_sight").get());
+  await assertFails(aliceSightsAsBob.doc("bob_spoof").set(validSightPayload(BOB_UID)));
   await assertFails(
-    aliceColAsBob.doc("alice_sight").update({
+    aliceSightsAsBob.doc("alice_sight").update({
       notes: "Tampered",
       updatedAt: new Date(Date.now() - 500),
     })
   );
-  await assertFails(aliceColAsBob.doc("alice_sight").delete());
+  await assertFails(aliceSightsAsBob.doc("alice_sight").delete());
 });

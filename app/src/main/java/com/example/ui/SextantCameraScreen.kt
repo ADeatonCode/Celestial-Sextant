@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -76,6 +78,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -129,6 +132,12 @@ fun SextantCameraScreen(
     var showCompassTipDialog by remember { mutableStateOf(false) }
     var viewportWidthPx by remember { mutableIntStateOf(0) }
     var viewportHeightPx by remember { mutableIntStateOf(0) }
+    var normalDeckHeightPx by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+
+    BackHandler(enabled = showAlignDialog) {
+        showAlignDialog = false
+    }
 
     val permissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -573,24 +582,58 @@ fun SextantCameraScreen(
             }
         }
 
-        // 2. Bottom Instrument Control Deck (cleanly below viewfinder so camera optical center is preserved)
+        // 2. Bottom Instrument Control Deck (cleanly below viewfinder so camera optical center is preserved;
+        // locks to the exact same height in Align mode so the HUD & crosshairs never shift by a single pixel)
+        val lockedAlignHeightModifier = if (showAlignDialog && normalDeckHeightPx > 0) {
+            Modifier.height(with(density) { normalDeckHeightPx.toDp() })
+        } else {
+            Modifier
+        }
         Surface(
             color = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
             modifier = Modifier
                 .fillMaxWidth()
+                .then(lockedAlignHeightModifier)
+                .onSizeChanged { size ->
+                    if (!showAlignDialog && size.height > 0) {
+                        normalDeckHeightPx = size.height
+                    }
+                }
                 .border(
                     width = 1.dp,
-                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                    color = if (showAlignDialog) {
+                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.8f)
+                    } else {
+                        MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                    },
                     shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
                 )
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
+            if (showAlignDialog) {
+                AlignOnTargetBottomDeck(
+                    liveState = liveState,
+                    hasCameraPermission = hasCameraPermission,
+                    zoomRatio = zoomRatio,
+                    onZoomChange = { zoomRatio = it },
+                    onDismiss = { showAlignDialog = false },
+                    onConfirmAlign = { body, limb ->
+                        showAlignDialog = false
+                        onCalibrateOnTarget(body, limb)
+                    },
+                    onResetCalibration = {
+                        showAlignDialog = false
+                        onResetOpticalCalibration()
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
                 // Body selector strip + Closest HUD-circle auto-lock button
                 val hudRadiusDeg = (liveState.cameraVerticalFovDeg * 0.16) / zoomRatio.coerceIn(1f, 6f)
                 val closestInCircle = remember(liveState.skyOverlayBodies, zoomRatio, liveState.cameraVerticalFovDeg) {
@@ -636,7 +679,24 @@ fun SextantCameraScreen(
                         modifier = Modifier.testTag("body_chip_closest")
                     )
 
-                    val quickBodies = remember { AlmanacEngine.catalog.take(10) }
+                    val quickBodies = remember(liveState.selectedBody.id, liveState.skyOverlayBodies) {
+                        val visibleIds = liveState.skyOverlayBodies.filter { it.hcDeg > 0.0 }.map { it.id }.toSet()
+                        val solarAndPolaris = AlmanacEngine.catalog.take(7) // Sun, Moon, 4 planets, Polaris
+                        val brightestVisibleStars = AlmanacEngine.catalog
+                            .drop(7)
+                            .filter { it.id in visibleIds }
+                            .sortedBy { it.magnitude }
+                            .take(10)
+                        buildList {
+                            if (solarAndPolaris.none { it.id == liveState.selectedBody.id } &&
+                                brightestVisibleStars.none { it.id == liveState.selectedBody.id }
+                            ) {
+                                add(liveState.selectedBody)
+                            }
+                            addAll(solarAndPolaris)
+                            addAll(brightestVisibleStars)
+                        }
+                    }
                     quickBodies.forEach { body ->
                         val selected = body.id == liveState.selectedBody.id
                         FilterChip(
@@ -846,22 +906,8 @@ fun SextantCameraScreen(
                     }
                 }
             }
-        }
-    }
-
-    if (showAlignDialog) {
-        AlignOnTargetDialog(
-            liveState = liveState,
-            onDismiss = { showAlignDialog = false },
-            onConfirmAlign = { body, limb ->
-                showAlignDialog = false
-                onCalibrateOnTarget(body, limb)
-            },
-            onResetCalibration = {
-                showAlignDialog = false
-                onResetOpticalCalibration()
             }
-        )
+        }
     }
 
     if (showCompassTipDialog) {
@@ -877,172 +923,278 @@ fun SextantCameraScreen(
 }
 
 @Composable
-private fun AlignOnTargetDialog(
+private fun AlignOnTargetBottomDeck(
     liveState: LiveSextantUiState,
+    hasCameraPermission: Boolean,
+    zoomRatio: Float,
+    onZoomChange: (Float) -> Unit,
     onDismiss: () -> Unit,
     onConfirmAlign: (CelestialBody, ObservedLimb) -> Unit,
-    onResetCalibration: () -> Unit
+    onResetCalibration: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val std = liveState.settings.almanacStandard
-    var chosenBody by remember { mutableStateOf(liveState.selectedBody) }
-    var chosenLimb by remember {
+    val nearestOverlay = remember(liveState.skyOverlayBodies) {
+        liveState.skyOverlayBodies.minByOrNull { it.angularDistanceDeg }
+    }
+    val nearestBody = remember(nearestOverlay?.id) {
+        nearestOverlay?.let { AlmanacEngine.bodyById(it.id) }
+    }
+
+    var useNearest by remember { mutableStateOf(false) }
+    var manualBody by remember { mutableStateOf(liveState.selectedBody) }
+    val effectiveBody = if (useNearest && nearestBody != null) nearestBody else manualBody
+
+    var diskLimb by remember {
         mutableStateOf(
             if (liveState.selectedBody.hasDiskLimb) {
                 liveState.selectedLimb
             } else {
-                ObservedLimb.CENTER
+                ObservedLimb.LOWER
             }
         )
     }
+    val effectiveLimb = if (effectiveBody.hasDiskLimb) diskLimb else ObservedLimb.CENTER
+
     val alignBodies = remember {
-        listOf("MOON", "SUN", "POLARIS", "VENUS", "JUPITER", "SIRIUS", "VEGA", "ARCTURUS")
-            .map { AlmanacEngine.bodyById(it) }
+        val priorityIds = listOf("MOON", "SUN", "POLARIS", "VENUS", "JUPITER", "MARS", "SATURN")
+        val priority = priorityIds.map { AlmanacEngine.bodyById(it) }
+        val remaining = AlmanacEngine.catalog.filter { c -> priorityIds.none { it == c.id } }
+        priority + remaining
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(
-                text = "Align Display to Target",
-                style = MaterialTheme.typography.titleLarge
-            )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "Point the center crosshair directly at the real object in the sky, confirm target & limb below, then tap Lock Alignment.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Text(
-                    text = "1. Select Reference Body",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    alignBodies.forEach { body ->
-                        FilterChip(
-                            selected = chosenBody.id == body.id,
-                            onClick = {
-                                chosenBody = body
-                                chosenLimb = if (body.hasDiskLimb) {
-                                    if (chosenLimb == ObservedLimb.CENTER) ObservedLimb.LOWER else chosenLimb
-                                } else {
-                                    ObservedLimb.CENTER
-                                }
-                            },
-                            label = { Text(body.displayName(std), style = MaterialTheme.typography.labelMedium) },
-                            modifier = Modifier.testTag("align_body_${body.id.lowercase()}")
-                        )
-                    }
-                }
-
-                if (chosenBody.hasDiskLimb) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .testTag("align_bottom_deck"),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            // Header row: Title + live current offsets + Reset
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "2. Select ${chosenBody.displayName(std)} Limb on Crosshair",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
+                        text = "Align Display to Target",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.secondary
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        val limbOptions = listOf(
-                            ObservedLimb.LOWER to "LL (Bottom)",
-                            ObservedLimb.UPPER to "UL (Top)",
-                            ObservedLimb.CENTER to "Center"
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "IE %+.1f' • Az %+.1f°",
+                            liveState.settings.indexErrorArcMin,
+                            liveState.settings.azimuthBiasDeg
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                TextButton(
+                    onClick = onResetCalibration,
+                    modifier = Modifier.testTag("align_reset_button")
+                ) {
+                    Icon(Icons.Outlined.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text("Reset", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            // Reference body row: Nearest + full almanac catalog
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = useNearest && nearestBody != null,
+                    enabled = nearestBody != null,
+                    onClick = {
+                        if (nearestBody != null) {
+                            useNearest = true
+                        }
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.GpsFixed,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
                         )
-                        limbOptions.forEach { (limb, caption) ->
-                            FilterChip(
-                                selected = chosenLimb == limb,
-                                onClick = { chosenLimb = limb },
-                                label = { Text(caption, style = MaterialTheme.typography.labelSmall) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("align_limb_${limb.code.lowercase()}")
+                    },
+                    label = {
+                        Text(
+                            text = if (nearestOverlay != null) {
+                                "Nearest • ${nearestOverlay.displayName} (${String.format(Locale.US, "%.1f°", nearestOverlay.angularDistanceDeg)})"
+                            } else {
+                                "Nearest"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.secondary,
+                        selectedLeadingIconColor = MaterialTheme.colorScheme.secondary
+                    ),
+                    modifier = Modifier.testTag("align_body_nearest")
+                )
+
+                alignBodies.forEach { body ->
+                    FilterChip(
+                        selected = !useNearest && manualBody.id == body.id,
+                        onClick = {
+                            useNearest = false
+                            manualBody = body
+                        },
+                        label = { Text(body.displayName(std), style = MaterialTheme.typography.labelMedium) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.primary
+                        ),
+                        modifier = Modifier.testTag("align_body_${body.id.lowercase()}")
+                    )
+                }
+            }
+
+            // Limb selection (LL / UL / Center) whenever Sun or Moon is the active target
+            if (effectiveBody.hasDiskLimb) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val limbOptions = listOf(
+                        ObservedLimb.LOWER to "LL (Bottom)",
+                        ObservedLimb.UPPER to "UL (Top)",
+                        ObservedLimb.CENTER to "Center"
+                    )
+                    limbOptions.forEach { (limb, caption) ->
+                        val isSel = effectiveLimb == limb
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (isSel) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isSel) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                                .clickable { diskLimb = limb }
+                                .padding(horizontal = 6.dp, vertical = 7.dp)
+                                .testTag("align_limb_${limb.code.lowercase()}")
+                        ) {
+                            Text(
+                                text = caption,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSel) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
-                    Text(
-                        text = when (chosenLimb) {
-                            ObservedLimb.LOWER -> "Lower Limb (LL): tangent the bottom edge of the ${chosenBody.displayName(std)} disk to the crosshair."
-                            ObservedLimb.UPPER -> "Upper Limb (UL): tangent the top edge of the ${chosenBody.displayName(std)} disk to the crosshair."
-                            ObservedLimb.CENTER -> "Center: center the entire ${chosenBody.displayName(std)} disk inside the crosshair gap."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.secondary
-                    )
                 }
-
-                if (chosenBody.id == "SUN") {
+                if (effectiveBody.id == "SUN") {
                     Text(
-                        text = "Safety: Use a solar filter or look only at your phone screen—never look directly at the Sun.",
+                        text = "Solar safety: use an ISO 12312-2 solar filter or Shade 14 welding glass on eyes & lens (see Help).",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.error
                     )
                 }
+            }
 
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
+            // Keep optical zoom handy during alignment so user can zoom in on Moon/Sun edge or stars
+            if (hasCameraPermission) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
+                    Text(
+                        text = String.format(Locale.US, "ZOOM %.1fx", zoomRatio),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Slider(
+                        value = zoomRatio,
+                        onValueChange = onZoomChange,
+                        valueRange = 1f..4f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.secondary,
+                            activeTrackColor = MaterialTheme.colorScheme.secondary
+                        ),
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(
-                                text = "Current Offsets",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = String.format(
-                                    Locale.US,
-                                    "IE %+.1f' • Compass %+.1f°",
-                                    liveState.settings.indexErrorArcMin,
-                                    liveState.settings.azimuthBiasDeg
-                                ),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        TextButton(
-                            onClick = onResetCalibration,
-                            modifier = Modifier.testTag("align_reset_button")
-                        ) {
-                            Icon(Icons.Outlined.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Reset")
-                        }
-                    }
+                            .weight(1f)
+                            .height(24.dp)
+                            .testTag("align_zoom_slider")
+                    )
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirmAlign(chosenBody, chosenLimb) },
-                modifier = Modifier.testTag("align_confirm_button")
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        // Bottom CTA row: Cancel + Lock Alignment (pinned right where Shoot & Log sits)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedButton(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("align_cancel_button")
             ) {
-                Text("Lock Alignment")
+                Text("Cancel", style = MaterialTheme.typography.labelLarge)
             }
-        },
-        dismissButton = {
-            OutlinedButton(onClick = onDismiss) {
-                Text("Cancel")
+
+            Button(
+                onClick = { onConfirmAlign(effectiveBody, effectiveLimb) },
+                enabled = !liveState.burstCapture.capturing,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.secondary,
+                    contentColor = MaterialTheme.colorScheme.onSecondary
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("align_confirm_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.CenterFocusStrong,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                val limbSuffix = if (effectiveBody.hasDiskLimb) " (${effectiveLimb.label(std)})" else ""
+                Text(
+                    text = "Lock to ${effectiveBody.displayName(std)}$limbSuffix",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
-    )
+    }
 }
 
 @Composable
@@ -1174,6 +1326,7 @@ private fun CameraXPreviewLayer(
     val lifecycleOwner = LocalLifecycleOwner.current
     val previewView = remember {
         PreviewView(context).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }

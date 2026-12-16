@@ -48,6 +48,16 @@ class SextantPreferencesRepository(context: Context) {
         )
     }
 
+    val disclaimerAcceptedFlow: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[KEY_DISCLAIMER_ACCEPTED] ?: false
+    }
+
+    suspend fun acceptNavigationDisclaimer() {
+        dataStore.edit { prefs ->
+            prefs[KEY_DISCLAIMER_ACCEPTED] = true
+        }
+    }
+
     suspend fun updateSettings(transform: (SextantSettings) -> SextantSettings) {
         dataStore.edit { prefs ->
             val current = SextantSettings(
@@ -90,5 +100,6 @@ class SextantPreferencesRepository(context: Context) {
         val KEY_DR_LAT = doublePreferencesKey("dr_lat")
         val KEY_DR_LON = doublePreferencesKey("dr_lon")
         val KEY_NIGHT_VISION = booleanPreferencesKey("night_vision_red")
+        val KEY_DISCLAIMER_ACCEPTED = booleanPreferencesKey("navigation_disclaimer_accepted")
     }
 }

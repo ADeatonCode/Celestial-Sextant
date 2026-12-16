@@ -10,6 +10,7 @@ import com.example.almanac.AltitudeCorrectionBreakdown
 import com.example.almanac.CelestialBody
 import com.example.almanac.EphemerisData
 import com.example.almanac.ObservedLimb
+import com.example.data.FixSessionRecord
 import com.example.data.SextantPreferencesRepository
 import com.example.data.SextantSettings
 import com.example.data.SightRecord
@@ -29,12 +30,14 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -44,6 +47,34 @@ sealed interface SightsUiState {
     data class Success(val sights: List<SightRecord>) : SightsUiState
     data class Error(val message: String) : SightsUiState
 }
+
+sealed interface FixSessionsUiState {
+    data object Loading : FixSessionsUiState
+    data class Success(val sessions: List<FixSessionRecord>) : FixSessionsUiState
+    data class Error(val message: String) : FixSessionsUiState
+}
+
+data class UnassignedMotionParams(
+    val runningFix: Boolean = false,
+    val speedKnots: Double = 0.0,
+    val trueCourseDeg: Double = 0.0
+)
+
+data class ActiveFixUiState(
+    val sessions: List<FixSessionRecord> = emptyList(),
+    val selectedFixId: String = "",
+    val activeSession: FixSessionRecord? = null,
+    val sightsInActiveFix: List<SightRecord> = emptyList(),
+    val sightCountByFixId: Map<String, Int> = emptyMap(),
+    val unassignedSightCount: Int = 0,
+    val totalSightCount: Int = 0,
+    val runningFix: Boolean = false,
+    val speedKnots: Double = 0.0,
+    val trueCourseDeg: Double = 0.0,
+    val assumedLatDeg: Double = 37.7749,
+    val assumedLonDeg: Double = -122.4194,
+    val fixSolution: CelestialFixSolution? = null
+)
 
 data class BurstCaptureState(
     val capturing: Boolean = false,
@@ -118,11 +149,39 @@ class SextantViewModel(
     private val _burstCapture = MutableStateFlow(BurstCaptureState())
     private val _statusBanner = MutableStateFlow<String?>(null)
 
+    // null = auto-pick latest saved Fix Session (or "" unassigned if no sessions exist)
+    private val _selectedFixId = MutableStateFlow<String?>(null)
+    private val _unassignedMotion = MutableStateFlow(UnassignedMotionParams())
+
+    // Cached World Magnetic Model declination (recomputed only when moving > 0.1° or > 1h)
+    private var cachedDeclinationLat = Double.NaN
+    private var cachedDeclinationLon = Double.NaN
+    private var cachedDeclinationEpochMs = 0L
+    private var cachedDeclinationDeg = 0.0
+
     val settings: StateFlow<SextantSettings> = preferencesRepository.settingsFlow
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
             initialValue = SextantSettings()
+        )
+
+    // Real-time Cloud Firestore Fix Sessions (unlimited named fixes)
+    val fixSessionsState: StateFlow<FixSessionsUiState> = sightRepository.observeFixSessions(currentUserId)
+        .map<List<FixSessionRecord>, FixSessionsUiState> { FixSessionsUiState.Success(it) }
+        .catch { error ->
+            val firestoreError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            val rootError = firestoreError ?: error
+            Log.w(TAG, "Error observing fix sessions", rootError)
+            emit(FixSessionsUiState.Error(rootError.message ?: "Failed to load fix sessions."))
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = FixSessionsUiState.Loading
         )
 
     // Two-tier Flow error handling for real-time Cloud Firestore sight logbook
@@ -188,13 +247,23 @@ class SextantViewModel(
 
         val refLat = if (phoneLoc.available) phoneLoc.latitude else inputs.prefs.drLatDeg
         val refLon = if (phoneLoc.available) phoneLoc.longitude else inputs.prefs.drLonDeg
-        val geoField = GeomagneticField(
-            refLat.toFloat(),
-            refLon.toFloat(),
-            0f,
-            inputs.utc
-        )
-        sensorEngine.setMagneticDeclination(geoField.declination.toDouble())
+        if (cachedDeclinationLat.isNaN() ||
+            kotlin.math.abs(refLat - cachedDeclinationLat) > 0.1 ||
+            kotlin.math.abs(refLon - cachedDeclinationLon) > 0.1 ||
+            kotlin.math.abs(inputs.utc - cachedDeclinationEpochMs) > 3_600_000L
+        ) {
+            val geoField = GeomagneticField(
+                refLat.toFloat(),
+                refLon.toFloat(),
+                0f,
+                inputs.utc
+            )
+            cachedDeclinationLat = refLat
+            cachedDeclinationLon = refLon
+            cachedDeclinationEpochMs = inputs.utc
+            cachedDeclinationDeg = geoField.declination.toDouble()
+            sensorEngine.setMagneticDeclination(cachedDeclinationDeg)
+        }
 
         // Calibrated optical pointing (applies saved Index Error & Compass Bias)
         val calibratedTrackingAltDeg = (
@@ -277,32 +346,95 @@ class SextantViewModel(
             burstCapture = burst,
             statusBanner = banner
         )
-    }.stateIn(
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
         initialValue = LiveSextantUiState()
     )
 
-    val fixSolution: StateFlow<CelestialFixSolution?> = combine(
+    private val fixInputs = combine(
+        fixSessionsState,
         sightsState,
+        _selectedFixId,
+        _unassignedMotion
+    ) { sessionsUi, sightsUi, requestedFixId, unassignedMotion ->
+        FixSelectionInputs(sessionsUi, sightsUi, requestedFixId, unassignedMotion)
+    }
+
+    val activeFixState: StateFlow<ActiveFixUiState> = combine(
+        fixInputs,
         settings,
         locationTracker.locationState
-    ) { sightsUi, prefs, phoneLoc ->
-        val allSights = (sightsUi as? SightsUiState.Success)?.sights.orEmpty()
-        val activeSights = allSights.filter { it.includedInFix }
-        if (activeSights.isEmpty()) {
+    ) { inputs, prefs, phoneLoc ->
+        val sessions = (inputs.sessionsUi as? FixSessionsUiState.Success)?.sessions.orEmpty()
+        val allSights = (inputs.sightsUi as? SightsUiState.Success)?.sights.orEmpty()
+        val sessionIds = sessions.map { it.id }.toSet()
+
+        val resolvedFixId = when {
+            inputs.requestedFixId == "" -> ""
+            inputs.requestedFixId != null && inputs.requestedFixId in sessionIds -> inputs.requestedFixId
+            sessions.isNotEmpty() -> sessions.first().id
+            else -> ""
+        }
+        val activeSession = sessions.firstOrNull { it.id == resolvedFixId }
+
+        val countsByFix = mutableMapOf<String, Int>()
+        var unassignedCount = 0
+        for (s in allSights) {
+            if (s.fixId.isBlank() || s.fixId !in sessionIds) {
+                unassignedCount++
+            } else {
+                countsByFix[s.fixId] = (countsByFix[s.fixId] ?: 0) + 1
+            }
+        }
+
+        val sightsInFix = if (resolvedFixId.isBlank()) {
+            allSights.filter { it.fixId.isBlank() || it.fixId !in sessionIds }
+        } else {
+            allSights.filter { it.fixId == resolvedFixId }
+        }
+
+        val runningFix = activeSession?.runningFix ?: inputs.unassignedMotion.runningFix
+        val speedKnots = activeSession?.speedKnots ?: inputs.unassignedMotion.speedKnots
+        val trueCourseDeg = activeSession?.trueCourseDeg ?: inputs.unassignedMotion.trueCourseDeg
+        val assumedLat = activeSession?.assumedLatDeg
+            ?: if (prefs.drLatDeg == 0.0 && prefs.drLonDeg == 0.0 && phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
+        val assumedLon = activeSession?.assumedLonDeg
+            ?: if (prefs.drLatDeg == 0.0 && prefs.drLonDeg == 0.0 && phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
+
+        val includedSights = sightsInFix.filter { it.includedInFix }
+        val solution = if (includedSights.isEmpty()) {
             null
         } else {
-            val drLat = prefs.drLatDeg
-            val drLon = prefs.drLonDeg
-            val startLat = if (drLat == 0.0 && drLon == 0.0 && phoneLoc.available) phoneLoc.latitude else drLat
-            val startLon = if (drLat == 0.0 && drLon == 0.0 && phoneLoc.available) phoneLoc.longitude else drLon
-            CelestialFixSolver.solveFix(activeSights, startLat, startLon)
+            CelestialFixSolver.solveFix(
+                sights = includedSights,
+                drLatDeg = assumedLat,
+                drLonDeg = assumedLon,
+                runningFix = runningFix,
+                speedKnots = speedKnots,
+                trueCourseDeg = trueCourseDeg
+            )
         }
+
+        ActiveFixUiState(
+            sessions = sessions,
+            selectedFixId = resolvedFixId,
+            activeSession = activeSession,
+            sightsInActiveFix = sightsInFix,
+            sightCountByFixId = countsByFix,
+            unassignedSightCount = unassignedCount,
+            totalSightCount = allSights.size,
+            runningFix = runningFix,
+            speedKnots = speedKnots,
+            trueCourseDeg = trueCourseDeg,
+            assumedLatDeg = assumedLat,
+            assumedLonDeg = assumedLon,
+            fixSolution = solution
+        )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-        initialValue = null
+        initialValue = ActiveFixUiState()
     )
 
     init {
@@ -381,6 +513,169 @@ class SextantViewModel(
     fun updateCalibration(transform: (SextantSettings) -> SextantSettings) {
         viewModelScope.launch {
             preferencesRepository.updateSettings(transform)
+        }
+    }
+
+    // --- Fix Sessions Management (Unlimited named fixes) ---
+
+    fun selectFixSession(fixId: String) {
+        _selectedFixId.value = fixId
+    }
+
+    fun createFixSession(
+        name: String,
+        runningFix: Boolean,
+        speedKnots: Double,
+        trueCourseDeg: Double,
+        assumedLatDeg: Double,
+        assumedLonDeg: Double,
+        notes: String
+    ) {
+        viewModelScope.launch {
+            val session = FixSessionRecord(
+                userId = currentUserId,
+                name = name,
+                runningFix = runningFix,
+                speedKnots = speedKnots,
+                trueCourseDeg = trueCourseDeg,
+                assumedLatDeg = assumedLatDeg,
+                assumedLonDeg = assumedLonDeg,
+                notes = notes
+            )
+            val result = sightRepository.createFixSession(session)
+            result.onSuccess { newId ->
+                _selectedFixId.value = newId
+                _statusBanner.value = "Created fix session: $name"
+            }.onFailure { err ->
+                _statusBanner.value = "Could not create fix: ${err.localizedMessage ?: "Unknown error"}"
+            }
+        }
+    }
+
+    fun updateFixSession(
+        fixId: String,
+        name: String,
+        runningFix: Boolean,
+        speedKnots: Double,
+        trueCourseDeg: Double,
+        assumedLatDeg: Double,
+        assumedLonDeg: Double,
+        notes: String
+    ) {
+        if (fixId.isBlank()) {
+            _unassignedMotion.value = UnassignedMotionParams(
+                runningFix = runningFix,
+                speedKnots = speedKnots.coerceIn(0.0, 60.0),
+                trueCourseDeg = AlmanacEngine.normalizeDegrees(trueCourseDeg)
+            )
+            viewModelScope.launch {
+                preferencesRepository.updateSettings {
+                    it.copy(
+                        drLatDeg = assumedLatDeg.coerceIn(-90.0, 90.0),
+                        drLonDeg = assumedLonDeg.coerceIn(-180.0, 180.0)
+                    )
+                }
+            }
+            return
+        }
+        viewModelScope.launch {
+            val res = sightRepository.updateFixSession(
+                fixId = fixId,
+                name = name,
+                runningFix = runningFix,
+                speedKnots = speedKnots,
+                trueCourseDeg = trueCourseDeg,
+                assumedLatDeg = assumedLatDeg,
+                assumedLonDeg = assumedLonDeg,
+                notes = notes
+            )
+            if (res.isFailure) {
+                _statusBanner.value = "Update failed: ${res.exceptionOrNull()?.localizedMessage}"
+            }
+        }
+    }
+
+    fun applyActiveFixMotion(
+        runningFix: Boolean,
+        speedKnots: Double,
+        trueCourseDeg: Double,
+        assumedLatDeg: Double,
+        assumedLonDeg: Double
+    ) {
+        val current = activeFixState.value
+        val activeSession = current.activeSession
+        if (activeSession == null) {
+            _unassignedMotion.value = UnassignedMotionParams(
+                runningFix = runningFix,
+                speedKnots = speedKnots.coerceIn(0.0, 60.0),
+                trueCourseDeg = AlmanacEngine.normalizeDegrees(trueCourseDeg)
+            )
+            viewModelScope.launch {
+                preferencesRepository.updateSettings {
+                    it.copy(
+                        drLatDeg = assumedLatDeg.coerceIn(-90.0, 90.0),
+                        drLonDeg = assumedLonDeg.coerceIn(-180.0, 180.0)
+                    )
+                }
+            }
+        } else {
+            updateFixSession(
+                fixId = activeSession.id,
+                name = activeSession.name,
+                runningFix = runningFix,
+                speedKnots = speedKnots,
+                trueCourseDeg = trueCourseDeg,
+                assumedLatDeg = assumedLatDeg,
+                assumedLonDeg = assumedLonDeg,
+                notes = activeSession.notes
+            )
+        }
+    }
+
+    fun syncActiveFixAssumedFromGps() {
+        val loc = locationTracker.locationState.value
+        if (!loc.available) {
+            _statusBanner.value = "Phone GPS fix not yet acquired."
+            return
+        }
+        val current = activeFixState.value
+        applyActiveFixMotion(
+            runningFix = current.runningFix,
+            speedKnots = current.speedKnots,
+            trueCourseDeg = current.trueCourseDeg,
+            assumedLatDeg = loc.latitude,
+            assumedLonDeg = loc.longitude
+        )
+        _statusBanner.value = "Assumed position synced to Phone GPS."
+    }
+
+    fun deleteFixSession(fixId: String) {
+        if (fixId.isBlank()) return
+        viewModelScope.launch {
+            // Preserve all observations by moving any linked sights back to unassigned ("")
+            val allSights = (sightsState.value as? SightsUiState.Success)?.sights.orEmpty()
+            allSights.filter { it.fixId == fixId && it.id.isNotBlank() }.forEach { sight ->
+                sightRepository.assignSightToFix(sight.id, "")
+            }
+            val res = sightRepository.deleteFixSession(fixId)
+            if (res.isSuccess) {
+                if (_selectedFixId.value == fixId) {
+                    _selectedFixId.value = null
+                }
+                _statusBanner.value = "Fix session deleted (sights kept in Unassigned)."
+            } else {
+                _statusBanner.value = "Could not delete fix: ${res.exceptionOrNull()?.localizedMessage}"
+            }
+        }
+    }
+
+    fun assignSightToFix(sightId: String, targetFixId: String) {
+        if (sightId.isBlank()) return
+        viewModelScope.launch {
+            val res = sightRepository.assignSightToFix(sightId, targetFixId)
+            if (res.isFailure) {
+                _statusBanner.value = "Could not move sight: ${res.exceptionOrNull()?.localizedMessage}"
+            }
         }
     }
 
@@ -544,7 +839,8 @@ class SextantViewModel(
     /**
      * Captures a 2.0-second dampened sensor burst (20 averaged samples), computes exact
      * USNO/IMCCE ephemeris and corrected altitude (Ho), captures phone GPS lat/lon at
-     * the exact time of sight, and persists the SightRecord to Cloud Firestore.
+     * the exact time of sight, and persists the SightRecord to Cloud Firestore under the
+     * active Fix Session.
      */
     fun captureDampedSight(notes: String = "", overrideBody: CelestialBody? = null) {
         if (_burstCapture.value.capturing) return
@@ -554,6 +850,10 @@ class SextantViewModel(
         } else {
             ObservedLimb.CENTER
         }
+        val activeFix = activeFixState.value
+        val targetFixId = activeFix.selectedFixId
+        val targetFixLabel = activeFix.activeSession?.name
+
         viewModelScope.launch {
             val totalSamples = 20
             val altSamples = mutableListOf<Double>()
@@ -615,6 +915,7 @@ class SextantViewModel(
                 val phoneLoc = locationTracker.locationState.value
                 val record = SightRecord(
                     userId = currentUserId,
+                    fixId = targetFixId,
                     bodyId = body.id,
                     bodyName = body.displayName(prefs.almanacStandard),
                     limb = limb.code,
@@ -636,7 +937,8 @@ class SextantViewModel(
 
                 val saveResult = sightRepository.saveSight(record)
                 if (saveResult.isSuccess) {
-                    _statusBanner.value = "Sight logged: ${record.bodyName} Ho ${AlmanacEngine.formatDegMin(record.observedAltDeg)} • Az ${String.format(Locale.US, "%05.1f°", record.azimuthDeg)}"
+                    val fixSuffix = if (!targetFixLabel.isNullOrBlank()) " → $targetFixLabel" else ""
+                    _statusBanner.value = "Sight logged$fixSuffix: ${record.bodyName} Ho ${AlmanacEngine.formatDegMin(record.observedAltDeg)} • Az ${String.format(Locale.US, "%05.1f°", record.azimuthDeg)}"
                 } else {
                     _statusBanner.value = "Could not save sight: ${saveResult.exceptionOrNull()?.localizedMessage ?: "Unknown error"}"
                 }
@@ -647,21 +949,24 @@ class SextantViewModel(
     }
 
     /**
-     * Logs a manually entered or marine-sextant sight using current USNO/IMCCE ephemeris
-     * and the phone's current GPS latitude/longitude.
+     * Logs a manually entered or marine-sextant sight using USNO/IMCCE ephemeris
+     * at [observedAtEpochMs] (allowing earlier running-fix sights to be logged cleanly)
+     * and assigns it to the currently active Fix Session.
      */
     fun logManualSight(
         body: CelestialBody,
         limb: ObservedLimb,
         sextantAltDeg: Double,
         azimuthDeg: Double,
-        notes: String
+        notes: String,
+        minutesAgo: Double = 0.0
     ) {
         viewModelScope.launch {
-            val nowMs = System.currentTimeMillis()
+            val offsetMs = (minutesAgo.coerceIn(0.0, 1440.0) * 60_000.0).toLong()
+            val sightEpochMs = (System.currentTimeMillis() - offsetMs).coerceAtLeast(1_000L)
             val prefs = settings.value
             val effectiveLimb = if (body.hasDiskLimb) limb else ObservedLimb.CENTER
-            val ephemeris = AlmanacEngine.computeEphemeris(body, nowMs, prefs.almanacStandard)
+            val ephemeris = AlmanacEngine.computeEphemeris(body, sightEpochMs, prefs.almanacStandard)
             val correction = AlmanacEngine.correctAltitude(
                 sextantAltDeg = sextantAltDeg,
                 limb = effectiveLimb,
@@ -674,13 +979,15 @@ class SextantViewModel(
                 pressureHpa = prefs.pressureHpa
             )
             val phoneLoc = locationTracker.locationState.value
+            val activeFix = activeFixState.value
             val record = SightRecord(
                 userId = currentUserId,
+                fixId = activeFix.selectedFixId,
                 bodyId = body.id,
                 bodyName = body.displayName(prefs.almanacStandard),
                 limb = effectiveLimb.code,
                 almanacStandard = prefs.almanacStandard.code,
-                observedAtEpochMs = nowMs,
+                observedAtEpochMs = sightEpochMs,
                 sextantAltDeg = sextantAltDeg,
                 observedAltDeg = correction.observedAltDeg,
                 azimuthDeg = AlmanacEngine.normalizeDegrees(azimuthDeg),
@@ -696,7 +1003,8 @@ class SextantViewModel(
             )
             val res = sightRepository.saveSight(record)
             _statusBanner.value = if (res.isSuccess) {
-                "Manual sight saved to logbook: ${record.bodyName} Ho ${AlmanacEngine.formatDegMin(record.observedAltDeg)}"
+                val fixSuffix = activeFix.activeSession?.name?.let { " → $it" } ?: ""
+                "Manual sight saved$fixSuffix: ${record.bodyName} Ho ${AlmanacEngine.formatDegMin(record.observedAltDeg)}"
             } else {
                 "Failed to save sight: ${res.exceptionOrNull()?.localizedMessage ?: "Error"}"
             }
@@ -745,6 +1053,13 @@ class SextantViewModel(
         val limb: ObservedLimb,
         val trim: Double,
         val prefs: SextantSettings
+    )
+
+    private data class FixSelectionInputs(
+        val sessionsUi: FixSessionsUiState,
+        val sightsUi: SightsUiState,
+        val requestedFixId: String?,
+        val unassignedMotion: UnassignedMotionParams
     )
 
     private companion object {

@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material3.Button
@@ -42,8 +43,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.almanac.AlmanacEngine
 import com.example.almanac.AlmanacStandard
 import com.example.data.SextantSettings
@@ -58,6 +61,7 @@ fun CalibrateScreen(
     onUpdateCalibration: ((SextantSettings) -> SextantSettings) -> Unit,
     onResetOpticalCalibration: () -> Unit,
     onSyncDrFromPhoneGps: () -> Unit,
+    onOpenHelp: () -> Unit,
     onSignOut: () -> Unit
 ) {
     val settings = liveState.settings
@@ -375,6 +379,28 @@ fun CalibrateScreen(
                         Icon(Icons.AutoMirrored.Outlined.Logout, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Sign Out")
+                    }
+                }
+            }
+
+            // 6. Illustrated Help & Field Manual
+            item {
+                CalibrationCard(title = "Field Manual & Help") {
+                    Text(
+                        text = "Learn every viewfinder symbol, sight reduction correction (Hs → Ho), Almanac coordinate, and Farley Running Fix diagram.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    FilledTonalButton(
+                        onClick = onOpenHelp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("calibrate_open_help_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Outlined.HelpOutline, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.open_help_manual_button))
                     }
                 }
             }

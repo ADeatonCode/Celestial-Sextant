@@ -23,32 +23,90 @@ object AlmanacEngine {
     private const val RAD_TO_DEG = 180.0 / PI
     private const val DELTA_T_SECONDS = 69.2 // IERS / USNO Bulletin A estimate for 2025-2027
 
+    private fun hmsToDeg(hours: Int, minutes: Int, seconds: Double): Double =
+        (hours + minutes / 60.0 + seconds / 3600.0) * 15.0
+
+    private fun dmsToDeg(sign: Int, degrees: Int, arcMin: Int, arcSec: Double): Double =
+        sign * (degrees + arcMin / 60.0 + arcSec / 3600.0)
+
+    /**
+     * Complete official USNO / HMNAO / IMCCE Nautical Almanac catalog (64 bodies):
+     * - Sun & Moon (with limb semi-diameter & parallax)
+     * - 4 Navigational Planets (Venus, Mars, Jupiter, Saturn)
+     * - Polaris (special latitude pole star)
+     * - All 57 Official Selected Navigational Stars (#1 Alpheratz through #57 Markab)
+     *   with ICRS/Hipparcos J2000.0 coordinates and annual proper motion.
+     */
     val catalog: List<CelestialBody> = listOf(
+        // 6 Solar System Navigational Bodies
         CelestialBody("SUN", "Sun", "Soleil", BodyCategory.SOLAR_SYSTEM, hasDiskLimb = true, magnitude = -26.7),
         CelestialBody("MOON", "Moon", "Lune", BodyCategory.SOLAR_SYSTEM, hasDiskLimb = true, magnitude = -12.6),
         CelestialBody("VENUS", "Venus", "Vénus", BodyCategory.SOLAR_SYSTEM, magnitude = -4.2),
         CelestialBody("MARS", "Mars", "Mars", BodyCategory.SOLAR_SYSTEM, magnitude = -1.2),
         CelestialBody("JUPITER", "Jupiter", "Jupiter", BodyCategory.SOLAR_SYSTEM, magnitude = -2.5),
         CelestialBody("SATURN", "Saturn", "Saturne", BodyCategory.SOLAR_SYSTEM, magnitude = 0.5),
-        // Primary USNO / IMCCE Selected Navigational Stars (J2000.0 RA & Dec in degrees)
-        CelestialBody("POLARIS", "Polaris", "Étoile Polaire", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.0, j2000RaDeg = 37.9545, j2000DecDeg = 89.2641),
-        CelestialBody("SIRIUS", "Sirius", "Sirius", BodyCategory.NAVIGATIONAL_STAR, magnitude = -1.46, j2000RaDeg = 101.2872, j2000DecDeg = -16.7161),
-        CelestialBody("CANOPUS", "Canopus", "Canopus", BodyCategory.NAVIGATIONAL_STAR, magnitude = -0.74, j2000RaDeg = 95.9879, j2000DecDeg = -52.6957),
-        CelestialBody("ARCTURUS", "Arcturus", "Arcturus", BodyCategory.NAVIGATIONAL_STAR, magnitude = -0.05, j2000RaDeg = 213.9153, j2000DecDeg = 19.1824),
-        CelestialBody("VEGA", "Vega", "Véga", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.03, j2000RaDeg = 279.2347, j2000DecDeg = 38.7837),
-        CelestialBody("CAPELLA", "Capella", "Capella", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.08, j2000RaDeg = 79.1723, j2000DecDeg = 45.9980),
-        CelestialBody("RIGEL", "Rigel", "Rigel", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.13, j2000RaDeg = 78.6345, j2000DecDeg = -8.2016),
-        CelestialBody("PROCYON", "Procyon", "Procyon", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.34, j2000RaDeg = 114.8255, j2000DecDeg = 5.2250),
-        CelestialBody("BETELGEUSE", "Betelgeuse", "Bételgeuse", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.42, j2000RaDeg = 88.7929, j2000DecDeg = 7.4071),
-        CelestialBody("ALTAIR", "Altair", "Altaïr", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.76, j2000RaDeg = 297.6958, j2000DecDeg = 8.8683),
-        CelestialBody("ALDEBARAN", "Aldebaran", "Aldébaran", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.86, j2000RaDeg = 68.9802, j2000DecDeg = 16.5093),
-        CelestialBody("SPICA", "Spica", "L'Épi (Spica)", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.97, j2000RaDeg = 201.2983, j2000DecDeg = -11.1613),
-        CelestialBody("ANTARES", "Antares", "Antarès", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.06, j2000RaDeg = 247.3519, j2000DecDeg = -26.4320),
-        CelestialBody("POLLUX", "Pollux", "Pollux", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.14, j2000RaDeg = 116.3290, j2000DecDeg = 28.0262),
-        CelestialBody("FOMALHAUT", "Fomalhaut", "Fomalhaut", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.16, j2000RaDeg = 344.4127, j2000DecDeg = -29.6222),
-        CelestialBody("DENEB", "Deneb", "Deneb", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.25, j2000RaDeg = 310.3580, j2000DecDeg = 45.2803),
-        CelestialBody("REGULUS", "Regulus", "Régulus", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.35, j2000RaDeg = 152.0929, j2000DecDeg = 11.9672),
-        CelestialBody("DUBHE", "Dubhe", "Dubhé", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.79, j2000RaDeg = 165.9319, j2000DecDeg = 61.7510)
+
+        // Polaris (tabulated separately in the Nautical Almanac for direct latitude & azimuth)
+        CelestialBody("POLARIS", "Polaris", "Étoile Polaire", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.98, j2000RaDeg = hmsToDeg(2, 31, 49.1), j2000DecDeg = dmsToDeg(+1, 89, 15, 50.8), bayerName = "α UMi", pmRaArcSecPerYr = 0.044, pmDecArcSecPerYr = -0.015),
+
+        // Official 57 Selected Navigational Stars (#1 Alpheratz .. #57 Markab, ordered by SHA)
+        CelestialBody("ALPHERATZ", "Alpheratz", "Alpheratz", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.06, j2000RaDeg = hmsToDeg(0, 8, 23.3), j2000DecDeg = dmsToDeg(+1, 29, 5, 25.5), almanacNumber = 1, bayerName = "α And", pmRaArcSecPerYr = 0.137, pmDecArcSecPerYr = -0.163),
+        CelestialBody("ANKAA", "Ankaa", "Ankaa", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.39, j2000RaDeg = hmsToDeg(0, 26, 17.1), j2000DecDeg = dmsToDeg(-1, 42, 18, 21.6), almanacNumber = 2, bayerName = "α Phe", pmRaArcSecPerYr = 0.233, pmDecArcSecPerYr = -0.356),
+        CelestialBody("SCHEDAR", "Schedar", "Schédar", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.23, j2000RaDeg = hmsToDeg(0, 40, 30.4), j2000DecDeg = dmsToDeg(+1, 56, 32, 14.4), almanacNumber = 3, bayerName = "α Cas", pmRaArcSecPerYr = 0.050, pmDecArcSecPerYr = -0.032),
+        CelestialBody("DIPHDA", "Diphda", "Diphda", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.04, j2000RaDeg = hmsToDeg(0, 43, 35.4), j2000DecDeg = dmsToDeg(-1, 17, 59, 11.8), almanacNumber = 4, bayerName = "β Cet", pmRaArcSecPerYr = 0.233, pmDecArcSecPerYr = 0.032),
+        CelestialBody("ACHERNAR", "Achernar", "Achernar", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.46, j2000RaDeg = hmsToDeg(1, 37, 42.8), j2000DecDeg = dmsToDeg(-1, 57, 14, 12.3), almanacNumber = 5, bayerName = "α Eri", pmRaArcSecPerYr = 0.088, pmDecArcSecPerYr = -0.040),
+        CelestialBody("HAMAL", "Hamal", "Hamal", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.00, j2000RaDeg = hmsToDeg(2, 7, 10.4), j2000DecDeg = dmsToDeg(+1, 23, 27, 44.7), almanacNumber = 6, bayerName = "α Ari", pmRaArcSecPerYr = 0.191, pmDecArcSecPerYr = -0.146),
+        CelestialBody("ACAMAR", "Acamar", "Acamar", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.91, j2000RaDeg = hmsToDeg(2, 58, 15.7), j2000DecDeg = dmsToDeg(-1, 40, 18, 16.9), almanacNumber = 7, bayerName = "θ¹ Eri", pmRaArcSecPerYr = -0.051, pmDecArcSecPerYr = 0.025),
+        CelestialBody("MENKAR", "Menkar", "Menkar", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.53, j2000RaDeg = hmsToDeg(3, 2, 16.8), j2000DecDeg = dmsToDeg(+1, 4, 5, 23.1), almanacNumber = 8, bayerName = "α Cet", pmRaArcSecPerYr = -0.012, pmDecArcSecPerYr = -0.079),
+        CelestialBody("MIRFAK", "Mirfak", "Mirfak", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.79, j2000RaDeg = hmsToDeg(3, 24, 19.4), j2000DecDeg = dmsToDeg(+1, 49, 51, 40.2), almanacNumber = 9, bayerName = "α Per", pmRaArcSecPerYr = 0.024, pmDecArcSecPerYr = -0.026),
+        CelestialBody("ALDEBARAN", "Aldebaran", "Aldébaran", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.85, j2000RaDeg = hmsToDeg(4, 35, 55.2), j2000DecDeg = dmsToDeg(+1, 16, 30, 33.5), almanacNumber = 10, bayerName = "α Tau", pmRaArcSecPerYr = 0.063, pmDecArcSecPerYr = -0.190),
+        CelestialBody("RIGEL", "Rigel", "Rigel", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.13, j2000RaDeg = hmsToDeg(5, 14, 32.3), j2000DecDeg = dmsToDeg(-1, 8, 12, 5.9), almanacNumber = 11, bayerName = "β Ori", pmRaArcSecPerYr = 0.002, pmDecArcSecPerYr = -0.001),
+        CelestialBody("CAPELLA", "Capella", "Capella", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.08, j2000RaDeg = hmsToDeg(5, 16, 41.4), j2000DecDeg = dmsToDeg(+1, 45, 59, 52.8), almanacNumber = 12, bayerName = "α Aur", pmRaArcSecPerYr = 0.076, pmDecArcSecPerYr = -0.427),
+        CelestialBody("BELLATRIX", "Bellatrix", "Bellatrix", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.64, j2000RaDeg = hmsToDeg(5, 25, 7.9), j2000DecDeg = dmsToDeg(+1, 6, 20, 58.9), almanacNumber = 13, bayerName = "γ Ori", pmRaArcSecPerYr = -0.009, pmDecArcSecPerYr = -0.013),
+        CelestialBody("ELNATH", "Elnath", "Elnath", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.65, j2000RaDeg = hmsToDeg(5, 26, 17.5), j2000DecDeg = dmsToDeg(+1, 28, 36, 26.8), almanacNumber = 14, bayerName = "β Tau", pmRaArcSecPerYr = 0.023, pmDecArcSecPerYr = -0.174),
+        CelestialBody("ALNILAM", "Alnilam", "Alnilam", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.70, j2000RaDeg = hmsToDeg(5, 36, 12.8), j2000DecDeg = dmsToDeg(-1, 1, 12, 6.9), almanacNumber = 15, bayerName = "ε Ori", pmRaArcSecPerYr = 0.001, pmDecArcSecPerYr = -0.001),
+        CelestialBody("BETELGEUSE", "Betelgeuse", "Bételgeuse", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.42, j2000RaDeg = hmsToDeg(5, 55, 10.3), j2000DecDeg = dmsToDeg(+1, 7, 24, 25.4), almanacNumber = 16, bayerName = "α Ori", pmRaArcSecPerYr = 0.027, pmDecArcSecPerYr = 0.011),
+        CelestialBody("CANOPUS", "Canopus", "Canopus", BodyCategory.NAVIGATIONAL_STAR, magnitude = -0.74, j2000RaDeg = hmsToDeg(6, 23, 57.1), j2000DecDeg = dmsToDeg(-1, 52, 41, 44.4), almanacNumber = 17, bayerName = "α Car", pmRaArcSecPerYr = 0.020, pmDecArcSecPerYr = 0.024),
+        CelestialBody("SIRIUS", "Sirius", "Sirius", BodyCategory.NAVIGATIONAL_STAR, magnitude = -1.46, j2000RaDeg = hmsToDeg(6, 45, 8.9), j2000DecDeg = dmsToDeg(-1, 16, 42, 58.0), almanacNumber = 18, bayerName = "α CMa", pmRaArcSecPerYr = -0.546, pmDecArcSecPerYr = -1.223),
+        CelestialBody("ADHARA", "Adhara", "Adhara", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.50, j2000RaDeg = hmsToDeg(6, 58, 37.5), j2000DecDeg = dmsToDeg(-1, 28, 58, 19.5), almanacNumber = 19, bayerName = "ε CMa", pmRaArcSecPerYr = 0.003, pmDecArcSecPerYr = 0.002),
+        CelestialBody("PROCYON", "Procyon", "Procyon", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.34, j2000RaDeg = hmsToDeg(7, 39, 18.1), j2000DecDeg = dmsToDeg(+1, 5, 13, 30.0), almanacNumber = 20, bayerName = "α CMi", pmRaArcSecPerYr = -0.717, pmDecArcSecPerYr = -1.035),
+        CelestialBody("POLLUX", "Pollux", "Pollux", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.14, j2000RaDeg = hmsToDeg(7, 45, 18.9), j2000DecDeg = dmsToDeg(+1, 28, 1, 34.3), almanacNumber = 21, bayerName = "β Gem", pmRaArcSecPerYr = -0.626, pmDecArcSecPerYr = -0.046),
+        CelestialBody("AVIOR", "Avior", "Avior", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.86, j2000RaDeg = hmsToDeg(8, 22, 30.8), j2000DecDeg = dmsToDeg(-1, 59, 30, 34.1), almanacNumber = 22, bayerName = "ε Car", pmRaArcSecPerYr = -0.025, pmDecArcSecPerYr = 0.022),
+        CelestialBody("SUHAIL", "Suhail", "Suhail", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.21, j2000RaDeg = hmsToDeg(9, 7, 59.8), j2000DecDeg = dmsToDeg(-1, 43, 25, 57.3), almanacNumber = 23, bayerName = "λ Vel", pmRaArcSecPerYr = -0.024, pmDecArcSecPerYr = 0.014),
+        CelestialBody("MIAPLACIDUS", "Miaplacidus", "Miaplacidus", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.68, j2000RaDeg = hmsToDeg(9, 13, 12.0), j2000DecDeg = dmsToDeg(-1, 69, 43, 1.9), almanacNumber = 24, bayerName = "β Car", pmRaArcSecPerYr = -0.156, pmDecArcSecPerYr = 0.109),
+        CelestialBody("ALPHARD", "Alphard", "Alphard", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.98, j2000RaDeg = hmsToDeg(9, 27, 35.2), j2000DecDeg = dmsToDeg(-1, 8, 39, 31.0), almanacNumber = 25, bayerName = "α Hya", pmRaArcSecPerYr = -0.014, pmDecArcSecPerYr = 0.034),
+        CelestialBody("REGULUS", "Regulus", "Régulus", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.35, j2000RaDeg = hmsToDeg(10, 8, 22.3), j2000DecDeg = dmsToDeg(+1, 11, 58, 1.9), almanacNumber = 26, bayerName = "α Leo", pmRaArcSecPerYr = -0.249, pmDecArcSecPerYr = 0.005),
+        CelestialBody("DUBHE", "Dubhe", "Dubhé", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.79, j2000RaDeg = hmsToDeg(11, 3, 43.7), j2000DecDeg = dmsToDeg(+1, 61, 45, 3.2), almanacNumber = 27, bayerName = "α UMa", pmRaArcSecPerYr = -0.136, pmDecArcSecPerYr = -0.035),
+        CelestialBody("DENEBOLA", "Denebola", "Dénébola", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.14, j2000RaDeg = hmsToDeg(11, 49, 3.6), j2000DecDeg = dmsToDeg(+1, 14, 34, 19.4), almanacNumber = 28, bayerName = "β Leo", pmRaArcSecPerYr = -0.499, pmDecArcSecPerYr = -0.114),
+        CelestialBody("GIENAH", "Gienah", "Gienah", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.59, j2000RaDeg = hmsToDeg(12, 15, 48.4), j2000DecDeg = dmsToDeg(-1, 17, 32, 30.9), almanacNumber = 29, bayerName = "γ Crv", pmRaArcSecPerYr = -0.160, pmDecArcSecPerYr = 0.022),
+        CelestialBody("ACRUX", "Acrux", "Acrux", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.77, j2000RaDeg = hmsToDeg(12, 26, 35.9), j2000DecDeg = dmsToDeg(-1, 63, 5, 56.7), almanacNumber = 30, bayerName = "α Cru", pmRaArcSecPerYr = -0.035, pmDecArcSecPerYr = -0.015),
+        CelestialBody("GACRUX", "Gacrux", "Gacrux", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.63, j2000RaDeg = hmsToDeg(12, 31, 9.9), j2000DecDeg = dmsToDeg(-1, 57, 6, 47.6), almanacNumber = 31, bayerName = "γ Cru", pmRaArcSecPerYr = 0.028, pmDecArcSecPerYr = -0.265),
+        CelestialBody("ALIOTH", "Alioth", "Alioth", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.77, j2000RaDeg = hmsToDeg(12, 54, 1.7), j2000DecDeg = dmsToDeg(+1, 55, 57, 35.4), almanacNumber = 32, bayerName = "ε UMa", pmRaArcSecPerYr = 0.112, pmDecArcSecPerYr = -0.009),
+        CelestialBody("SPICA", "Spica", "L'Épi (Spica)", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.97, j2000RaDeg = hmsToDeg(13, 25, 11.6), j2000DecDeg = dmsToDeg(-1, 11, 9, 40.8), almanacNumber = 33, bayerName = "α Vir", pmRaArcSecPerYr = -0.043, pmDecArcSecPerYr = -0.032),
+        CelestialBody("ALKAID", "Alkaid", "Alkaïd", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.86, j2000RaDeg = hmsToDeg(13, 47, 32.4), j2000DecDeg = dmsToDeg(+1, 49, 18, 47.8), almanacNumber = 34, bayerName = "η UMa", pmRaArcSecPerYr = -0.121, pmDecArcSecPerYr = -0.016),
+        CelestialBody("HADAR", "Hadar", "Hadar", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.61, j2000RaDeg = hmsToDeg(14, 3, 49.4), j2000DecDeg = dmsToDeg(-1, 60, 22, 22.9), almanacNumber = 35, bayerName = "β Cen", pmRaArcSecPerYr = -0.034, pmDecArcSecPerYr = -0.025),
+        CelestialBody("MENKENT", "Menkent", "Menkent", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.06, j2000RaDeg = hmsToDeg(14, 6, 41.0), j2000DecDeg = dmsToDeg(-1, 36, 22, 11.8), almanacNumber = 36, bayerName = "θ Cen", pmRaArcSecPerYr = -0.520, pmDecArcSecPerYr = -0.518),
+        CelestialBody("ARCTURUS", "Arcturus", "Arcturus", BodyCategory.NAVIGATIONAL_STAR, magnitude = -0.05, j2000RaDeg = hmsToDeg(14, 15, 39.7), j2000DecDeg = dmsToDeg(+1, 19, 10, 56.7), almanacNumber = 37, bayerName = "α Boo", pmRaArcSecPerYr = -1.093, pmDecArcSecPerYr = -1.999),
+        CelestialBody("RIGIL_KENTAURUS", "Rigil Kentaurus", "Rigil Kentaurus", BodyCategory.NAVIGATIONAL_STAR, magnitude = -0.27, j2000RaDeg = hmsToDeg(14, 39, 36.5), j2000DecDeg = dmsToDeg(-1, 60, 50, 2.3), almanacNumber = 38, bayerName = "α Cen", pmRaArcSecPerYr = -3.679, pmDecArcSecPerYr = 0.474),
+        CelestialBody("ZUBENELGENUBI", "Zubenelgenubi", "Zubenelgenubi", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.75, j2000RaDeg = hmsToDeg(14, 50, 52.7), j2000DecDeg = dmsToDeg(-1, 16, 2, 30.4), almanacNumber = 39, bayerName = "α² Lib", pmRaArcSecPerYr = -0.106, pmDecArcSecPerYr = -0.069),
+        CelestialBody("KOCHAB", "Kochab", "Kochab", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.08, j2000RaDeg = hmsToDeg(14, 50, 42.3), j2000DecDeg = dmsToDeg(+1, 74, 9, 19.8), almanacNumber = 40, bayerName = "β UMi", pmRaArcSecPerYr = -0.032, pmDecArcSecPerYr = 0.012),
+        CelestialBody("ALPHECCA", "Alphecca", "Alphecca", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.23, j2000RaDeg = hmsToDeg(15, 34, 41.3), j2000DecDeg = dmsToDeg(+1, 26, 42, 52.9), almanacNumber = 41, bayerName = "α CrB", pmRaArcSecPerYr = 0.121, pmDecArcSecPerYr = -0.090),
+        CelestialBody("ANTARES", "Antares", "Antarès", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.96, j2000RaDeg = hmsToDeg(16, 29, 24.5), j2000DecDeg = dmsToDeg(-1, 26, 25, 55.2), almanacNumber = 42, bayerName = "α Sco", pmRaArcSecPerYr = -0.012, pmDecArcSecPerYr = -0.023),
+        CelestialBody("ATRIA", "Atria", "Atria", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.92, j2000RaDeg = hmsToDeg(16, 48, 39.9), j2000DecDeg = dmsToDeg(-1, 69, 1, 39.8), almanacNumber = 43, bayerName = "α TrA", pmRaArcSecPerYr = 0.018, pmDecArcSecPerYr = -0.031),
+        CelestialBody("SABIK", "Sabik", "Sabik", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.43, j2000RaDeg = hmsToDeg(17, 10, 22.7), j2000DecDeg = dmsToDeg(-1, 15, 43, 29.7), almanacNumber = 44, bayerName = "η Oph", pmRaArcSecPerYr = 0.040, pmDecArcSecPerYr = 0.099),
+        CelestialBody("SHAULA", "Shaula", "Shaula", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.63, j2000RaDeg = hmsToDeg(17, 33, 36.5), j2000DecDeg = dmsToDeg(-1, 37, 6, 13.8), almanacNumber = 45, bayerName = "λ Sco", pmRaArcSecPerYr = -0.009, pmDecArcSecPerYr = -0.031),
+        CelestialBody("RASALHAGUE", "Rasalhague", "Rasalhague", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.07, j2000RaDeg = hmsToDeg(17, 34, 56.1), j2000DecDeg = dmsToDeg(+1, 12, 33, 36.1), almanacNumber = 46, bayerName = "α Oph", pmRaArcSecPerYr = 0.109, pmDecArcSecPerYr = -0.222),
+        CelestialBody("ELTANIN", "Eltanin", "Eltanin", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.23, j2000RaDeg = hmsToDeg(17, 56, 36.4), j2000DecDeg = dmsToDeg(+1, 51, 29, 20.0), almanacNumber = 47, bayerName = "γ Dra", pmRaArcSecPerYr = -0.009, pmDecArcSecPerYr = -0.023),
+        CelestialBody("KAUS_AUSTRALIS", "Kaus Australis", "Kaus Australis", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.85, j2000RaDeg = hmsToDeg(18, 24, 10.3), j2000DecDeg = dmsToDeg(-1, 34, 23, 4.6), almanacNumber = 48, bayerName = "ε Sgr", pmRaArcSecPerYr = -0.039, pmDecArcSecPerYr = -0.124),
+        CelestialBody("VEGA", "Vega", "Véga", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.03, j2000RaDeg = hmsToDeg(18, 36, 56.3), j2000DecDeg = dmsToDeg(+1, 38, 47, 1.3), almanacNumber = 49, bayerName = "α Lyr", pmRaArcSecPerYr = 0.201, pmDecArcSecPerYr = 0.286),
+        CelestialBody("NUNKI", "Nunki", "Nunki", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.02, j2000RaDeg = hmsToDeg(18, 55, 15.9), j2000DecDeg = dmsToDeg(-1, 26, 17, 48.2), almanacNumber = 50, bayerName = "σ Sgr", pmRaArcSecPerYr = 0.015, pmDecArcSecPerYr = -0.053),
+        CelestialBody("ALTAIR", "Altair", "Altaïr", BodyCategory.NAVIGATIONAL_STAR, magnitude = 0.77, j2000RaDeg = hmsToDeg(19, 50, 47.0), j2000DecDeg = dmsToDeg(+1, 8, 52, 6.0), almanacNumber = 51, bayerName = "α Aql", pmRaArcSecPerYr = 0.536, pmDecArcSecPerYr = 0.385),
+        CelestialBody("PEACOCK", "Peacock", "Peacock", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.94, j2000RaDeg = hmsToDeg(20, 25, 38.9), j2000DecDeg = dmsToDeg(-1, 56, 44, 6.3), almanacNumber = 52, bayerName = "α Pav", pmRaArcSecPerYr = 0.008, pmDecArcSecPerYr = -0.086),
+        CelestialBody("DENEB", "Deneb", "Deneb", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.25, j2000RaDeg = hmsToDeg(20, 41, 25.9), j2000DecDeg = dmsToDeg(+1, 45, 16, 49.2), almanacNumber = 53, bayerName = "α Cyg", pmRaArcSecPerYr = 0.002, pmDecArcSecPerYr = 0.002),
+        CelestialBody("ENIF", "Enif", "Enif", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.39, j2000RaDeg = hmsToDeg(21, 44, 11.2), j2000DecDeg = dmsToDeg(+1, 9, 52, 30.0), almanacNumber = 54, bayerName = "ε Peg", pmRaArcSecPerYr = 0.027, pmDecArcSecPerYr = 0.000),
+        CelestialBody("AL_NAIR", "Al Na'ir", "Al Naïr", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.74, j2000RaDeg = hmsToDeg(22, 8, 14.0), j2000DecDeg = dmsToDeg(-1, 46, 57, 39.5), almanacNumber = 55, bayerName = "α Gru", pmRaArcSecPerYr = 0.127, pmDecArcSecPerYr = -0.148),
+        CelestialBody("FOMALHAUT", "Fomalhaut", "Fomalhaut", BodyCategory.NAVIGATIONAL_STAR, magnitude = 1.16, j2000RaDeg = hmsToDeg(22, 57, 39.0), j2000DecDeg = dmsToDeg(-1, 29, 37, 20.1), almanacNumber = 56, bayerName = "α PsA", pmRaArcSecPerYr = 0.329, pmDecArcSecPerYr = -0.165),
+        CelestialBody("MARKAB", "Markab", "Markab", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.49, j2000RaDeg = hmsToDeg(23, 4, 45.7), j2000DecDeg = dmsToDeg(+1, 15, 12, 19.0), almanacNumber = 57, bayerName = "α Peg", pmRaArcSecPerYr = 0.060, pmDecArcSecPerYr = -0.043)
     )
 
     fun bodyById(id: String): CelestialBody =
@@ -560,9 +618,16 @@ object AlmanacEngine {
         t: Double,
         gast: Double
     ): InstantCoords {
+        // Apply annual proper motion from J2000.0 to epoch T (important for Rigil Kentaurus, Arcturus, Sirius, Procyon)
+        val yearsFromJ2000 = t * 100.0
+        val cosDec0 = cos(body.j2000DecDeg * DEG_TO_RAD).coerceAtLeast(0.01)
+        val raWithPmDeg = body.j2000RaDeg + (body.pmRaArcSecPerYr * yearsFromJ2000) / (3600.0 * cosDec0)
+        val decWithPmDeg = (body.j2000DecDeg + (body.pmDecArcSecPerYr * yearsFromJ2000) / 3600.0)
+            .coerceIn(-89.99, 89.99)
+
         // Rigorous IAU precession from J2000.0 to epoch T (important especially for Polaris!)
-        val ra0 = body.j2000RaDeg * DEG_TO_RAD
-        val dec0 = body.j2000DecDeg * DEG_TO_RAD
+        val ra0 = raWithPmDeg * DEG_TO_RAD
+        val dec0 = decWithPmDeg * DEG_TO_RAD
 
         val zeta = ((2306.2181 * t + 0.30188 * t * t + 0.017998 * t * t * t) / 3600.0) * DEG_TO_RAD
         val z = ((2306.2181 * t + 1.09468 * t * t + 0.018203 * t * t * t) / 3600.0) * DEG_TO_RAD

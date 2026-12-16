@@ -272,4 +272,182 @@ class CelestialNavigationUnitTest {
         )
         assertEquals(53.13, squareCropFov, 0.2)
     }
+
+    @Test
+    fun farleyStationarySixSightFixMatchesTeacupEquationsAndRecoversExactPosition() {
+        val trueLat = 34.4208
+        val trueLon = -119.6982
+        val epochMs = 1797296400000L // 2026-12-15 01:00:00 UTC
+
+        val bodyIds = listOf("POLARIS", "SIRIUS", "RIGEL", "CAPELLA", "VEGA", "ALDEBARAN")
+        val sights = bodyIds.mapIndexed { idx, id ->
+            val body = AlmanacEngine.bodyById(id)
+            val ephem = AlmanacEngine.computeEphemeris(body, epochMs, AlmanacStandard.USNO)
+            val (_, trueHc, trueZn) = CelestialFixSolver.computeHcAndZn(
+                latDeg = trueLat,
+                lonDeg = trueLon,
+                ghaDeg = ephem.ghaDeg,
+                decDeg = ephem.decDeg
+            )
+            SightRecord(
+                id = "stat_$idx",
+                userId = "nav_1",
+                fixId = "fix_stationary",
+                bodyId = body.id,
+                bodyName = body.displayName(AlmanacStandard.USNO),
+                limb = "CENTER",
+                almanacStandard = "USNO",
+                observedAtEpochMs = epochMs,
+                sextantAltDeg = trueHc,
+                observedAltDeg = trueHc,
+                azimuthDeg = trueZn,
+                ghaDeg = ephem.ghaDeg,
+                decDeg = ephem.decDeg,
+                includedInFix = true
+            )
+        }
+
+        // Assumed position ~12 nm away from true position (< 20 nm Farley rule)
+        val fix = CelestialFixSolver.solveFix(
+            sights = sights,
+            drLatDeg = trueLat - 0.15,
+            drLonDeg = trueLon + 0.15,
+            runningFix = false
+        )
+        assertNotNull(fix)
+        val ws = fix!!.farleyWorksheet
+        assertNotNull(ws)
+        assertTrue("Stationary 6-sight fix must converge", fix.converged)
+        assertEquals(6, ws!!.sightCountN)
+        // Trigonometric identity: A + C = Σ(cos² + sin²) = N = 6.0
+        assertEquals(6.0, ws.sumA + ws.sumC, 1e-6)
+        assertTrue("Determinant G must be positive", ws.detG > 0.1)
+        assertTrue("Initial dist should be < 20 nm", ws.firstStepDistNm < 20.0)
+        assertEquals(trueLat, fix.latitudeDeg, 0.002)
+        assertEquals(trueLon, fix.longitudeDeg, 0.002)
+        assertTrue("RMS residual should be < 0.05 nm", fix.rmsResidualNm < 0.05)
+    }
+
+    @Test
+    fun farleyRunningSixSightFixAdvancesLopsAlongCourseAndRecoversFinalPosition() {
+        // Vessel sails at 8.0 knots on True Course TC = 060° for 2.0 hours (16.0 nm total run)
+        // Taking 6 sights spaced 24 minutes apart (0..120 min)
+        val startLat = 28.0000
+        val startLon = -140.0000
+        val speedKnots = 8.0
+        val trueCourseDeg = 60.0
+        val tcRad = trueCourseDeg * PI / 180.0
+        val startEpochMs = 1797292800000L // 2026-12-15 00:00:00 UTC
+
+        val bodyIds = listOf("POLARIS", "SIRIUS", "RIGEL", "CAPELLA", "PROCYON", "ALDEBARAN")
+        val stepMinutes = 24L
+        val totalHours = (stepMinutes * (bodyIds.size - 1)) / 60.0 // 2.0 hours
+
+        val cosMidLat = cos((startLat + (speedKnots * totalHours * cos(tcRad) / 120.0)) * PI / 180.0)
+
+        fun vesselPositionAtHours(elapsedHours: Double): Pair<Double, Double> {
+            val runNm = speedKnots * elapsedHours
+            val lat = startLat + (runNm * cos(tcRad)) / 60.0
+            val lon = startLon + (runNm * sin(tcRad)) / (60.0 * cosMidLat)
+            return lat to lon
+        }
+
+        val (finalTrueLat, finalTrueLon) = vesselPositionAtHours(totalHours)
+
+        val sights = bodyIds.mapIndexed { idx, id ->
+            val elapsedMin = idx * stepMinutes
+            val elapsedHours = elapsedMin / 60.0
+            val obsEpochMs = startEpochMs + elapsedMin * 60_000L
+            val (latAtSight, lonAtSight) = vesselPositionAtHours(elapsedHours)
+
+            val body = AlmanacEngine.bodyById(id)
+            val ephem = AlmanacEngine.computeEphemeris(body, obsEpochMs, AlmanacStandard.USNO)
+            val (_, trueHc, trueZn) = CelestialFixSolver.computeHcAndZn(
+                latDeg = latAtSight,
+                lonDeg = lonAtSight,
+                ghaDeg = ephem.ghaDeg,
+                decDeg = ephem.decDeg
+            )
+            SightRecord(
+                id = "run_$idx",
+                userId = "nav_1",
+                fixId = "fix_running",
+                bodyId = body.id,
+                bodyName = body.displayName(AlmanacStandard.USNO),
+                limb = "CENTER",
+                almanacStandard = "USNO",
+                observedAtEpochMs = obsEpochMs,
+                sextantAltDeg = trueHc,
+                observedAltDeg = trueHc,
+                azimuthDeg = trueZn,
+                ghaDeg = ephem.ghaDeg,
+                decDeg = ephem.decDeg,
+                includedInFix = true
+            )
+        }
+
+        // Start Farley solver from an Assumed Position ~15 nm off the final position
+        val fix = CelestialFixSolver.solveFix(
+            sights = sights,
+            drLatDeg = startLat,
+            drLonDeg = startLon,
+            runningFix = true,
+            speedKnots = speedKnots,
+            trueCourseDeg = trueCourseDeg
+        )
+        assertNotNull(fix)
+        assertTrue("Running fix must converge", fix!!.converged)
+        assertTrue("Must flag isRunningFix = true", fix.isRunningFix)
+
+        val ws = fix.farleyWorksheet!!
+        assertEquals(6, ws.sightCountN)
+        assertEquals(6.0, ws.sumA + ws.sumC, 1e-6)
+        // Earliest sight should have Roffset = 8 kt * 2.0 hr = 16.0 nm; latest sight Roffset = 0.0 nm
+        assertEquals(16.0, fix.reductionsAtFix.first().runningOffsetNm, 0.01)
+        assertEquals(0.0, fix.reductionsAtFix.last().runningOffsetNm, 0.01)
+
+        // Recovered position at T_fix must match true final position within < 0.05 nm (~0.0008°)
+        val errorNm = CelestialFixSolver.computeFarleyDistNm(
+            finalTrueLat,
+            finalTrueLon,
+            fix.latitudeDeg,
+            fix.longitudeDeg
+        )
+        assertTrue("Farley running fix error ($errorNm nm) must be < 0.05 nm", errorNm < 0.05)
+        assertTrue("Advanced LOP RMS residual (${fix.rmsResidualNm} nm) must be < 0.05 nm", fix.rmsResidualNm < 0.05)
+    }
+
+    @Test
+    fun official64BodyCatalogCoversAll57NavigationalStarsPolarisPlanetsSunAndMoon() {
+        val catalog = AlmanacEngine.catalog
+        assertEquals("Must contain 64 total bodies (Sun, Moon, 4 planets, Polaris, 57 stars)", 64, catalog.size)
+        assertEquals("All body IDs must be unique", 64, catalog.map { it.id }.toSet().size)
+
+        val numberedStars = catalog.mapNotNull { it.almanacNumber }.sorted()
+        assertEquals("Must include official Nautical Almanac stars #1..#57", (1..57).toList(), numberedStars)
+        assertEquals("Alpheratz must be star #1", "ALPHERATZ", catalog.first { it.almanacNumber == 1 }.id)
+        assertEquals("Markab must be star #57", "MARKAB", catalog.first { it.almanacNumber == 57 }.id)
+
+        // Verify valid ephemeris computation for every single one of the 64 bodies in Dec 2026
+        val epochMs = 1797292800000L // 2026-12-15 00:00:00 UTC
+        for (body in catalog) {
+            val ep = AlmanacEngine.computeEphemeris(body, epochMs, AlmanacStandard.USNO)
+            assertTrue("${body.id} GHA must be in [0, 360)", ep.ghaDeg in 0.0..360.0)
+            assertTrue("${body.id} Dec must be in [-90, 90]", ep.decDeg in -90.0..90.0)
+            if (body.almanacNumber != null || body.id == "POLARIS") {
+                assertNotNull("${body.id} must compute SHA", ep.shaDeg)
+                assertTrue("${body.id} SHA must be in [0, 360)", ep.shaDeg!! in 0.0..360.0)
+            }
+        }
+
+        // Spot-check 2026 precessed USNO Nautical Almanac positions
+        val polaris = AlmanacEngine.computeEphemeris(AlmanacEngine.bodyById("POLARIS"), epochMs, AlmanacStandard.USNO)
+        assertEquals("Polaris 2026 Dec (~89° 22' N)", 89.37, polaris.decDeg, 0.05)
+
+        val alpheratz = AlmanacEngine.computeEphemeris(AlmanacEngine.bodyById("ALPHERATZ"), epochMs, AlmanacStandard.USNO)
+        assertEquals("Alpheratz 2026 SHA (~357.6°)", 357.6, alpheratz.shaDeg!!, 0.3)
+
+        val sirius = AlmanacEngine.computeEphemeris(AlmanacEngine.bodyById("SIRIUS"), epochMs, AlmanacStandard.USNO)
+        assertEquals("Sirius 2026 SHA (~258.4°)", 258.4, sirius.shaDeg!!, 0.3)
+    }
 }

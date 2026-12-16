@@ -4,6 +4,11 @@
     <string name="nav_almanac">Almanac</string>
     <string name="nav_fix">Fix Plot</string>
     <string name="nav_calibrate">Calibrate</string>
+    <string name="nav_help">Help</string>
+    <string name="help_hero_cd">Illustration of a brass marine sextant and celestial sphere</string>
+    <string name="help_manual_title">Celestial Sextant Guide</string>
+    <string name="help_manual_subtitle">Graphical &amp; text guide to every readout, correction, and fix equation.</string>
+    <string name="open_help_manual_button">Open Graphical &amp; Text Help Manual</string>
     <string name="camera_permission_title">Optical Horizon Viewfinder</string>
     <string name="camera_permission_desc">Camera access aligns the horizon reticle with celestial bodies while accelerometer and gyroscope fusion dampens hand and vessel motion.</string>
     <string name="camera_permission_button">Enable Camera Viewfinder</string>
@@ -12,4 +17,7 @@
     <string name="shoot_sight">Shoot Sight</string>
     <string name="averaging_sight">Averaging…</string>
     <string name="night_vision_cd">Toggle red bridge night vision</string>
+    <string name="disclaimer_title">Navigation Safety Disclaimer</string>
+    <string name="disclaimer_body">Celestial Sextant is intended as a training, educational, and sight-reduction companion—not a replacement for a traditional marine sextant, official nautical almanacs, certified navigation equipment, or paper charts at sea.\n\nSmartphone sensors (cameras, gyroscopes, and compasses) are subject to magnetic interference, calibration drift, and optical limitations. Never rely solely on this app to navigate a vessel or make safety-of-life decisions. Always verify your position using approved marine navigation instruments.</string>
+    <string name="disclaimer_accept_button">I Understand &amp; Accept</string>
 </resources>

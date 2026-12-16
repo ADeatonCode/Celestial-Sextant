@@ -5,14 +5,29 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Help
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.MenuBook
@@ -21,6 +36,8 @@ import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -30,6 +47,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -41,10 +59,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
@@ -64,6 +84,7 @@ import com.example.sensors.SextantSensorEngine
 import com.example.ui.AlmanacScreen
 import com.example.ui.CalibrateScreen
 import com.example.ui.FixAndLogScreen
+import com.example.ui.HelpScreen
 import com.example.ui.SextantCameraScreen
 import com.example.ui.SextantViewModel
 import com.example.ui.SightsUiState
@@ -72,6 +93,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.launch
 
 enum class SextantTab(
     val route: String,
@@ -82,7 +104,8 @@ enum class SextantTab(
     SEXTANT("sextant", "Sextant", Icons.Filled.CameraAlt, Icons.Outlined.CameraAlt),
     ALMANAC("almanac", "Almanac", Icons.Filled.MenuBook, Icons.Outlined.MenuBook),
     FIX_LOG("fix_log", "Fix & Log", Icons.Filled.Explore, Icons.Outlined.Explore),
-    CALIBRATE("calibrate", "Calibrate", Icons.Filled.Tune, Icons.Outlined.Tune)
+    CALIBRATE("calibrate", "Calibrate", Icons.Filled.Tune, Icons.Outlined.Tune),
+    HELP("help", "Help", Icons.AutoMirrored.Filled.Help, Icons.AutoMirrored.Outlined.HelpOutline)
 }
 
 class MainActivity : ComponentActivity() {
@@ -97,6 +120,14 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun CelestialSextantAppRoot() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val preferencesRepository = remember(context) {
+        SextantPreferencesRepository(context.applicationContext)
+    }
+    val disclaimerAccepted by preferencesRepository.disclaimerAcceptedFlow
+        .collectAsStateWithLifecycle(initialValue = null)
+
     val auth = remember { Firebase.auth }
     var currentUser by remember { mutableStateOf(auth.currentUser) }
 
@@ -111,17 +142,109 @@ fun CelestialSextantAppRoot() {
     val user = currentUser
     if (user == null) {
         CelestialSextantTheme(nightVisionRed = false) {
-            AuthScreen(
-                onAuthSuccess = { currentUser = Firebase.auth.currentUser }
-            )
+            Box(modifier = Modifier.fillMaxSize()) {
+                AuthScreen(
+                    allowAutoSignIn = disclaimerAccepted == true,
+                    onAuthSuccess = { currentUser = Firebase.auth.currentUser }
+                )
+                if (disclaimerAccepted == false) {
+                    NavigationDisclaimerOverlay(
+                        onAccept = {
+                            scope.launch { preferencesRepository.acceptNavigationDisclaimer() }
+                        }
+                    )
+                }
+            }
         }
     } else {
         val uid = user.uid
         key(uid) {
             AuthenticatedSextantShell(
                 currentUserId = uid,
-                userEmail = user.email
+                userEmail = user.email,
+                showDisclaimer = disclaimerAccepted == false,
+                onAcceptDisclaimer = {
+                    scope.launch { preferencesRepository.acceptNavigationDisclaimer() }
+                }
             )
+        }
+    }
+}
+
+/**
+ * In-window Compose modal overlay for the first-launch Navigation Safety Disclaimer.
+ * Renders directly inside MainActivity's window hierarchy (avoiding secondary Dialog
+ * WindowManager SurfaceSyncGroup contention during cold startup).
+ */
+@Composable
+private fun NavigationDisclaimerOverlay(
+    onAccept: () -> Unit
+) {
+    // Intercept hardware Back press while disclaimer is active
+    BackHandler(enabled = true) {}
+
+    val scrimInteraction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.72f))
+            .clickable(
+                interactionSource = scrimInteraction,
+                indication = null,
+                onClick = {}
+            )
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(24.dp),
+            tonalElevation = 8.dp,
+            shadowElevation = 12.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 460.dp)
+                .border(
+                    width = 1.dp,
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(24.dp)
+                )
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(34.dp)
+                )
+                Text(
+                    text = stringResource(R.string.disclaimer_title),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = stringResource(R.string.disclaimer_body),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState())
+                )
+                Button(
+                    onClick = onAccept,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("accept_disclaimer_button")
+                ) {
+                    Text(stringResource(R.string.disclaimer_accept_button))
+                }
+            }
         }
     }
 }
@@ -129,7 +252,9 @@ fun CelestialSextantAppRoot() {
 @Composable
 private fun AuthenticatedSextantShell(
     currentUserId: String,
-    userEmail: String?
+    userEmail: String?,
+    showDisclaimer: Boolean,
+    onAcceptDisclaimer: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -177,7 +302,7 @@ private fun AuthenticatedSextantShell(
 
     val liveState by viewModel.liveState.collectAsStateWithLifecycle()
     val sightsState by viewModel.sightsState.collectAsStateWithLifecycle()
-    val fixSolution by viewModel.fixSolution.collectAsStateWithLifecycle()
+    val activeFixState by viewModel.activeFixState.collectAsStateWithLifecycle()
 
     var activeTab by rememberSaveable { mutableStateOf(SextantTab.SEXTANT) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -221,7 +346,14 @@ private fun AuthenticatedSextantShell(
                                             contentDescription = tab.label
                                         )
                                     },
-                                    label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) },
+                                    label = {
+                                        Text(
+                                            text = tab.label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    },
                                     modifier = Modifier.testTag("nav_${tab.route}")
                                 )
                             }
@@ -288,8 +420,15 @@ private fun AuthenticatedSextantShell(
                             SextantTab.FIX_LOG -> FixAndLogScreen(
                                 liveState = liveState,
                                 sightsState = sightsState,
-                                fixSolution = fixSolution,
+                                activeFixState = activeFixState,
+                                onSelectFixSession = viewModel::selectFixSession,
+                                onCreateFixSession = viewModel::createFixSession,
+                                onUpdateFixSession = viewModel::updateFixSession,
+                                onDeleteFixSession = viewModel::deleteFixSession,
+                                onApplyActiveFixMotion = viewModel::applyActiveFixMotion,
+                                onSyncActiveFixAssumedFromGps = viewModel::syncActiveFixAssumedFromGps,
                                 onToggleSightInFix = viewModel::toggleSightInFix,
+                                onAssignSightToFix = viewModel::assignSightToFix,
                                 onUpdateSightNotes = viewModel::updateSightNotes,
                                 onDeleteSight = viewModel::deleteSight,
                                 onLogManualSight = viewModel::logManualSight
@@ -302,6 +441,7 @@ private fun AuthenticatedSextantShell(
                                 onUpdateCalibration = viewModel::updateCalibration,
                                 onResetOpticalCalibration = viewModel::resetOpticalCalibration,
                                 onSyncDrFromPhoneGps = viewModel::syncDrFromPhoneGps,
+                                onOpenHelp = { activeTab = SextantTab.HELP },
                                 onSignOut = {
                                     viewModel.stopHardwareSensors()
                                     signOutUser(
@@ -310,9 +450,15 @@ private fun AuthenticatedSextantShell(
                                     )
                                 }
                             )
+
+                            SextantTab.HELP -> HelpScreen()
                         }
                     }
                 }
+            }
+
+            if (showDisclaimer) {
+                NavigationDisclaimerOverlay(onAccept = onAcceptDisclaimer)
             }
         }
     }
