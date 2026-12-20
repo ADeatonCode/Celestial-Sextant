@@ -10,17 +10,18 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+// Holds the answer for one sight after we compare what you measured (Ho) to your guessed spot (Hc).
 data class SightReductionResult(
     val sight: SightRecord,
-    val lhaDeg: Double,
-    val computedAltDeg: Double,
-    val trueAzimuthDeg: Double,
-    val interceptNm: Double, // Raw Doffset_n = (Ho - Hc) * 60 nm (Positive = Toward, Negative = Away)
-    val isToward: Boolean,
-    val runningOffsetNm: Double = 0.0, // Roffset_n = V * (T_fix - t_n) in nm
-    val p1Deg: Double = interceptNm / 60.0, // p1_n = Doffset_n / 60
-    val p2Deg: Double = 0.0, // p2_n = (Roffset_n / 60) * cos(AZM_n - TC)
-    val effectiveInterceptNm: Double = interceptNm // (p1_n + p2_n) * 60 nm (advanced LOP intercept)
+    val lhaDeg: Double,                   // Local angle to the star from your guessed spot.
+    val computedAltDeg: Double,           // How high the star SHOULD be from your guessed spot (Hc).
+    val trueAzimuthDeg: Double,           // True compass direction toward the star (Zn).
+    val interceptNm: Double,              // Miles off from your guess (+ means Toward the star, - means Away).
+    val isToward: Boolean,                // True if your line moves closer to the star.
+    val runningOffsetNm: Double = 0.0,    // Extra miles your boat moved if doing a Running Fix.
+    val p1Deg: Double = interceptNm / 60.0, // Intercept converted from nautical miles into degrees.
+    val p2Deg: Double = 0.0,              // Extra degree shift from your boat moving.
+    val effectiveInterceptNm: Double = interceptNm // Total miles shifted after advancing the line.
 )
 
 /**
@@ -67,19 +68,10 @@ data class CelestialFixSolution(
 )
 
 /**
- * Celestial Navigation Sight Reduction & Lat/Lon Fix Solver.
- *
- * Implements Rodger E. Farley's "Celestial Navigation in a Teacup" (p. 69) least-squares
- * equations for stationary and running fixes from multiple LOPs from a fixed assumed position:
- *   p1_n = Doffset_n / 60
- *   p2_n = (Roffset_n / 60) * cos(AZM_n - TC)
- *   A = Σ cos(AZM_n)^2,   B = Σ cos(AZM_n) * sin(AZM_n),   C = Σ sin(AZM_n)^2
- *   D = Σ cos(AZM_n) * (p1_n + p2_n),   E = Σ sin(AZM_n) * (p1_n + p2_n),   G = A * C - B^2
- *   LON_I = LON_A + (A * E - B * D) / (G * cos(LAT_A))
- *   LAT_I = LAT_A + (C * D - B * E) / G
- *   dist  = 60 * sqrt((LON_I - LON_A)^2 * cos(LAT_A)^2 + (LAT_I - LAT_A)^2)
- * Automatically iterates from the improved position whenever dist is significant (> 0.001 nm,
- * implementing Farley's "< 20 nm or re-center on improved fix" rule to full convergence).
+ * The math brain that finds WHERE you are on Earth!
+ * Each star sight gives us a straight Line of Position (LOP).
+ * When 2 or more lines cross, that crossing spot is your Fix (Latitude & Longitude).
+ * If your boat is moving, it slides older lines forward along your speed and course.
  */
 object CelestialFixSolver {
 
@@ -87,9 +79,9 @@ object CelestialFixSolver {
     private const val RAD_TO_DEG = 180.0 / PI
 
     /**
-     * Computes Hc (Computed Altitude) and Zn (True Azimuth) for a celestial body with
-     * ephemeris (ghaDeg, decDeg) viewed from an assumed/DR position (latDeg, lonDeg).
-     * Convention: East longitude is positive (+), West longitude is negative (-).
+     * Given a guessed spot on Earth (Lat, Lon) and where the star is (GHA, Dec),
+     * tells us how HIGH the star should look (Hc) and what DIRECTION to look (Zn).
+     * Rule: North and East are positive (+); South and West are negative (-).
      */
     fun computeHcAndZn(
         latDeg: Double,
@@ -119,6 +111,7 @@ object CelestialFixSolver {
         return Triple(lhaDeg, hcDeg, znDeg)
     }
 
+    // Compares one sight against your assumed spot and optionally slides it forward if your boat moved.
     fun reduceSight(
         sight: SightRecord,
         assumedLatDeg: Double,
@@ -161,11 +154,8 @@ object CelestialFixSolver {
     }
 
     /**
-     * Solves observer Latitude and Longitude from [sights] using Farley's "Celestial Navigation
-     * in a Teacup" (p. 69) stationary or running fix equations starting from ([drLatDeg], [drLonDeg]).
-     *
-     * When [runningFix] is true and [speedKnots] > 0, each sight's LOP is advanced to the latest
-     * sight timestamp (T_fix) along [trueCourseDeg] using Roffset_n = V * (T_fix - t_n).
+     * Takes all checked sights in a fix and finds the best-matching Latitude & Longitude.
+     * It repeats the math a few times, getting closer and closer until the spot stops moving!
      */
     fun solveFix(
         sights: List<SightRecord>,

@@ -144,6 +144,10 @@
           "type": "string",
           "description": "Optional navigator notes for this sight"
         },
+        "manualAlmanac": {
+          "type": "string",
+          "description": "Optional compact encoded manual Nautical Almanac worksheet entries (<= 600 chars)"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

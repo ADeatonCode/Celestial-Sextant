@@ -8,6 +8,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.example.R
 
+// Bold, clean font used for big titles and buttons.
 val SpaceGroteskFontFamily = FontFamily(
     Font(R.font.space_grotesk, FontWeight.Normal),
     Font(R.font.space_grotesk, FontWeight.Medium),
@@ -15,6 +16,7 @@ val SpaceGroteskFontFamily = FontFamily(
     Font(R.font.space_grotesk, FontWeight.Bold)
 )
 
+// Easy-to-read font used for normal sentences and descriptions.
 val IbmPlexSansFontFamily = FontFamily(
     Font(R.font.ibm_plex_sans, FontWeight.Normal),
     Font(R.font.ibm_plex_sans, FontWeight.Medium),
@@ -22,6 +24,7 @@ val IbmPlexSansFontFamily = FontFamily(
     Font(R.font.ibm_plex_sans, FontWeight.Bold)
 )
 
+// Fixed-width font where every digit is the same width so angles and times line up nicely.
 val JetBrainsMonoFontFamily = FontFamily(
     Font(R.font.jetbrains_mono, FontWeight.Normal),
     Font(R.font.jetbrains_mono, FontWeight.Medium),
@@ -29,6 +32,7 @@ val JetBrainsMonoFontFamily = FontFamily(
     Font(R.font.jetbrains_mono, FontWeight.Bold)
 )
 
+// Lists all text sizes used across the whole app so everything looks neat and consistent.
 val AppTypography = Typography(
     displayLarge = TextStyle(
         fontFamily = SpaceGroteskFontFamily,

@@ -7,27 +7,24 @@ import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
 
 /**
- * Firestore document model for an unlimited named celestial navigation Fix Session
- * stored under: /users/{userId}/fixes/{fixId}
+ * Holds info for one named "Fix Session" (a group of star or sun sights used together
+ * to find your spot on Earth). Saved privately in your Google cloud folder.
  *
- * Each Fix Session holds unlimited sights (via SightRecord.fixId == id) and stores
- * the vessel motion & assumed position parameters required by Farley's
- * "Celestial Navigation in a Teacup" stationary and running fix equations.
- *
- * NOTE: Boolean field uses `runningFix` (never `isRunningFix`) for exact Firestore POJO parity.
+ * It also remembers if your boat was parked (stationary) or moving (running fix),
+ * plus your speed, direction, and best-guess starting spot.
  */
 @Keep
 @IgnoreExtraProperties
 data class FixSessionRecord(
-    @DocumentId val id: String = "",
-    val userId: String = "",
-    val name: String = "Fix #1",
-    val runningFix: Boolean = false,
-    val speedKnots: Double = 0.0,
-    val trueCourseDeg: Double = 0.0,
-    val assumedLatDeg: Double = 37.7749,
-    val assumedLonDeg: Double = -122.4194,
-    val notes: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    @DocumentId val id: String = "",          // Unique ID name made by the cloud.
+    val userId: String = "",                  // Which Google account owns this fix.
+    val name: String = "Fix #1",              // Friendly name like "Morning Sun Run".
+    val runningFix: Boolean = false,          // True if the boat was moving between sights.
+    val speedKnots: Double = 0.0,             // How fast the boat is moving (in knots).
+    val trueCourseDeg: Double = 0.0,          // Direction the boat is heading (0 to 360 degrees).
+    val assumedLatDeg: Double = 37.7749,      // Best-guess latitude (north/south).
+    val assumedLonDeg: Double = -122.4194,    // Best-guess longitude (east/west).
+    val notes: String = "",                   // Extra notes you want to remember.
+    @ServerTimestamp val createdAt: Timestamp? = null, // When this fix was first saved.
+    @ServerTimestamp val updatedAt: Timestamp? = null  // When this fix was last changed.
 )

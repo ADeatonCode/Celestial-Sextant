@@ -54,6 +54,8 @@ import com.example.data.SextantSettings
 import com.example.ui.components.DampingWaveformCanvas
 import java.util.Locale
 
+// Settings and tune-up screen where you calm down shaky readings, fix compass offsets,
+// set weather/elevation for air-bending math, pick night mode, and sign out.
 @Composable
 fun CalibrateScreen(
     liveState: LiveSextantUiState,
@@ -102,7 +104,7 @@ fun CalibrateScreen(
                 }
             }
 
-            // 1. Sensor-Fusion & Velocity-Adaptive Dampening Card
+            // Card 1: Shake-smoothing slider and live wiggle graph.
             item {
                 CalibrationCard(title = "9-DOF Fusion & Adaptive Dampening") {
                     Row(
@@ -176,7 +178,7 @@ fun CalibrateScreen(
                 }
             }
 
-            // 2. Optical Display Alignment (IE & Compass Bias)
+            // Card 2: Manual sliders for fine-tuning lens tilt (IE) and compass offset.
             item {
                 CalibrationCard(title = "Optical Display Alignment (IE & Compass)") {
                     Text(
@@ -211,7 +213,7 @@ fun CalibrateScreen(
                 }
             }
 
-            // 3. Almanac Standard & Night Vision
+            // Card 3: Pick US/French almanac style and red night-vision mode.
             item {
                 CalibrationCard(title = "Almanac Standard & Bridge Lighting") {
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -253,7 +255,7 @@ fun CalibrateScreen(
                 }
             }
 
-            // 4. Optical Corrections (Atmospheric Refraction, Elevation, Pressure, Temp)
+            // Card 4: Your height above sea level and weather so we know how much air bends starlight.
             item {
                 CalibrationCard(title = "Sight Reduction Corrections (Ha → Ho)") {
                     Text(
@@ -359,7 +361,7 @@ fun CalibrateScreen(
                 }
             }
 
-            // 4. Dead Reckoning (DR) Assumed Position
+            // Card 5: Backup starting guess spot (used when phone GPS is off).
             item {
                 CalibrationCard(title = "Dead Reckoning (DR) Position") {
                     Text(
@@ -418,7 +420,7 @@ fun CalibrateScreen(
                 }
             }
 
-            // 5. Navigator Account & Cloud Sync
+            // Card 6: Shows which Google account is signed in + Sign Out button.
             item {
                 CalibrationCard(title = "Navigator Cloud Account") {
                     Text(
@@ -440,7 +442,7 @@ fun CalibrateScreen(
                 }
             }
 
-            // 6. Illustrated Help & Field Manual
+            // Card 7: Shortcut to open the illustrated field guide.
             item {
                 CalibrationCard(title = "Field Manual & Help") {
                     Text(
@@ -477,6 +479,7 @@ fun CalibrateScreen(
     }
 }
 
+// Reusable rounded card wrapper used for each settings group on this screen.
 @Composable
 private fun CalibrationCard(
     title: String,
@@ -505,6 +508,7 @@ private fun CalibrationCard(
     }
 }
 
+// Reusable label + number + slider row.
 @Composable
 private fun SliderRow(
     label: String,

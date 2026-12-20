@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.sensors.OpticalLockState
 import com.example.ui.SkyOverlayBody
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import java.util.Locale
@@ -33,13 +34,11 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Optical Sextant Horizon & Pitch Ladder Reticle + AR Celestial Star/Body Overlay
- * drawn over the live CameraX preview.
- *
- * Projects visible Almanac celestial bodies (Sun, Moon, planets, navigational stars)
- * from (Hc, Zn) onto the live camera view using damped Altitude, True Azimuth, Roll,
- * and optical Zoom ratio. Draws approximate angular disk size for Sun/Moon, magnitude-scaled
- * star symbols for stars/planets, name/size labels, and off-screen target guidance arrows.
+ * Draws the see-through aiming lines right on top of the live camera picture:
+ * - Level horizon line and degree ladder that tilt with the phone.
+ * - Floating labels for stars, planets, Sun, and Moon in their real sky spots.
+ * - Off-screen arrows telling you which way to turn to find your selected star.
+ * - A green lock-on corner box when Optical Lock is following a bright star dot.
  */
 @Composable
 fun SextantReticleCanvas(
@@ -53,6 +52,7 @@ fun SextantReticleCanvas(
     hideDrawnBodies: Boolean = false,
     zoomRatio: Float,
     cameraVerticalFovDeg: Double = 54.0,
+    opticalLock: OpticalLockState = OpticalLockState(),
     modifier: Modifier = Modifier
 ) {
     val primaryColor = MaterialTheme.colorScheme.primary
@@ -69,7 +69,7 @@ fun SextantReticleCanvas(
         val minDim = minOf(size.width, size.height)
         val reticleRadius = minDim * 0.24f
 
-        // Real hardware Camera2 vertical FOV scaled by optical zoomRatio
+        // Figure out how many screen pixels equal 1 degree of sky (updates when you pinch-zoom).
         val effectiveZoom = zoomRatio.coerceIn(1f, 12f)
         val vFovDeg = cameraVerticalFovDeg.toFloat().coerceIn(20f, 110f)
         val pxPerDeg = (size.height / vFovDeg) * effectiveZoom
@@ -85,9 +85,9 @@ fun SextantReticleCanvas(
         drawLine(bracketAlpha, Offset(size.width - margin, margin), Offset(size.width - margin - bracketLen, margin), bracketStroke)
         drawLine(bracketAlpha, Offset(size.width - margin, margin), Offset(size.width - margin, margin + bracketLen), bracketStroke)
 
-        // Rotated horizon & pitch ladder aligned to horizon roll
+        // Spin the horizon bar and degree rungs opposite the phone's lean so they stay flat.
         rotate(degrees = (-rollDeg).toFloat(), pivot = Offset(cx, cy)) {
-            // Artificial horizon line at 0° altitude
+            // Flat 0° horizon line.
             val horizonY = cy + (dampenedAltDeg.toFloat() * pxPerDeg)
             if (horizonY in -size.height * 0.3f..size.height * 1.3f) {
                 drawLine(
@@ -156,7 +156,7 @@ fun SextantReticleCanvas(
             )
         }
 
-        // AR Celestial Sky Overlay: Keyed Star/Planet/Sun/Moon Name & Approximate Size
+        // Draw floating sky labels for visible stars, planets, Sun, and Moon.
         if (showSkyOverlay) {
             val rollRad = (-rollDeg) * (PI / 180.0)
             val cosR = cos(rollRad)
@@ -295,7 +295,7 @@ fun SextantReticleCanvas(
                         topLeft = Offset(labelX + padH, labelY + padV)
                     )
                 } else if (body.isSelectedTarget) {
-                    // Selected target is OFF-SCREEN: draw directional guidance chevron on viewfinder edge
+                    // Target star is outside the camera view: draw an arrow showing which way to turn.
                     val angleRad = atan2(
                         (rawDx * sinR + rawDy * cosR),
                         (rawDx * cosR - rawDy * sinR)
@@ -355,7 +355,7 @@ fun SextantReticleCanvas(
             }
         }
 
-        // Fixed central optical sextant sight ring (camera optical axis)
+        // Fixed center aiming circle (stays locked to the middle of the camera lens).
         drawCircle(
             color = ringColor.copy(alpha = 0.9f),
             radius = reticleRadius,
@@ -363,7 +363,7 @@ fun SextantReticleCanvas(
             style = Stroke(width = if (isStable) 2.2.dp.toPx() else 1.5.dp.toPx())
         )
 
-        // Burst averaging progress arc when shooting sight
+        // Filling progress ring while taking a steady multi-sample sight.
         if (burstProgress > 0f) {
             drawArc(
                 color = stableColor,
@@ -376,8 +376,7 @@ fun SextantReticleCanvas(
             )
         }
 
-        // Near-transparent 1px full-width horizontal & full-height vertical sighting hairlines
-        // so pinpoint stars and Sun/Moon limbs remain clearly visible right through the intersection
+        // Super-thin see-through crosshair lines so tiny faint stars don't get hidden.
         val hairlineColor = ringColor.copy(alpha = 0.26f)
         drawLine(
             color = hairlineColor,
@@ -391,9 +390,79 @@ fun SextantReticleCanvas(
             end = Offset(cx, size.height),
             strokeWidth = 1f
         )
+
+        // Draw the Optical Lock tracking box around the bright dot we locked onto.
+        if (opticalLock.enabled) {
+            if (opticalLock.isLocked) {
+                val tx = (opticalLock.screenNormX * size.width).coerceIn(16f, size.width - 16f)
+                val ty = (opticalLock.screenNormY * size.height).coerceIn(16f, size.height - 16f)
+                val lockColor = if (opticalLock.frameRejectedFastMotion) dangerColor else stableColor
+                val half = 18.dp.toPx()
+                val arm = 6.dp.toPx()
+                val sw = 2.dp.toPx()
+
+                // Faint tether showing real-time pixel offset being compensated from optical axis
+                drawLine(
+                    color = lockColor.copy(alpha = 0.55f),
+                    start = Offset(cx, cy),
+                    end = Offset(tx, ty),
+                    strokeWidth = 1.2.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 5f))
+                )
+                // Four corner brackets around tracked star/planet
+                drawLine(lockColor, Offset(tx - half, ty - half), Offset(tx - half + arm, ty - half), sw)
+                drawLine(lockColor, Offset(tx - half, ty - half), Offset(tx - half, ty - half + arm), sw)
+                drawLine(lockColor, Offset(tx + half, ty - half), Offset(tx + half - arm, ty - half), sw)
+                drawLine(lockColor, Offset(tx + half, ty - half), Offset(tx + half, ty - half + arm), sw)
+                drawLine(lockColor, Offset(tx - half, ty + half), Offset(tx - half + arm, ty + half), sw)
+                drawLine(lockColor, Offset(tx - half, ty + half), Offset(tx - half, ty + half - arm), sw)
+                drawLine(lockColor, Offset(tx + half, ty + half), Offset(tx + half - arm, ty + half), sw)
+                drawLine(lockColor, Offset(tx + half, ty + half), Offset(tx + half, ty + half - arm), sw)
+
+                val tagText = if (opticalLock.frameRejectedFastMotion) {
+                    "FAST"
+                } else {
+                    String.format(Locale.US, "LOCK Δ%+.2f°", opticalLock.deltaAltDeg)
+                }
+                val lockLayout = textMeasurer.measure(
+                    text = tagText,
+                    style = TextStyle(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = lockColor
+                    )
+                )
+                val padH = 5.dp.toPx()
+                val padV = 2.dp.toPx()
+                val pw = lockLayout.size.width + padH * 2f
+                val ph = lockLayout.size.height + padV * 2f
+                val lx = (tx - pw / 2f).coerceIn(8f, (size.width - pw - 8f).coerceAtLeast(8f))
+                val ly = (ty - half - ph - 4.dp.toPx()).coerceAtLeast(72f)
+                drawRoundRect(
+                    color = labelBgColor,
+                    topLeft = Offset(lx, ly),
+                    size = Size(pw, ph),
+                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                )
+                drawText(lockLayout, topLeft = Offset(lx + padH, ly + padV))
+            } else {
+                // Searching ring pulse indicator right inside the crosshair
+                drawCircle(
+                    color = primaryColor.copy(alpha = 0.55f),
+                    radius = reticleRadius * 0.62f,
+                    center = Offset(cx, cy),
+                    style = Stroke(
+                        width = 1.2.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f))
+                    )
+                )
+            }
+        }
     }
 }
 
+// Keeps compass angle differences neatly between -180° and +180°.
 private fun wrapSignedDeg(delta: Double): Double {
     var d = delta % 360.0
     if (d > 180.0) d -= 360.0
@@ -402,8 +471,8 @@ private fun wrapSignedDeg(delta: Double): Double {
 }
 
 /**
- * Live oscilloscope comparing Raw Accelerometer pitch (jittery coral trace) against
- * Gyro+Accel Sensor-Fusion Dampened pitch (smooth teal trace).
+ * Small live wiggle graph comparing bouncy raw gravity tilt (red line)
+ * against the calm, smoothed sextant reading (teal line).
  */
 @Composable
 fun DampingWaveformCanvas(

@@ -673,5 +673,182 @@ class CelestialNavigationUnitTest {
         // Alphard sits south of Jupiter near Dec -8.7°
         assertEquals("Alphard Dec on Dec 19, 2026 (~-8.7°)", -8.7, alphardEp.decDeg, 0.2)
     }
-}
 
+    @Test
+    fun opticalCentroidTrackingAndRollCompensationRecoverTrueHa() {
+        val pxPerDeg = 20.0
+        val rollDeg = 30.0
+        val rollRad = (-rollDeg) * PI / 180.0
+        val sensorAlt = 42.0
+
+        // Simulate a star truly at +3.5° above center (dAlt = +3.5°, dAz = 0°), viewed with 30° clockwise roll
+        val rawDx = 0.0
+        val rawDy = -3.5 * pxPerDeg
+        val screenDx = (rawDx * cos(rollRad) - rawDy * sin(rollRad)).toFloat()
+        val screenDy = (rawDx * sin(rollRad) + rawDy * cos(rollRad)).toFloat()
+
+        val offset = com.example.sensors.OpticalOffsetMath.computeAngularOffset(
+            dxPx = screenDx,
+            dyPx = screenDy,
+            pxPerDeg = pxPerDeg,
+            rollDeg = rollDeg,
+            sensorAltDeg = sensorAlt
+        )
+        assertEquals("Recovered deltaAlt must match +3.5°", 3.5, offset.deltaAltDeg, 1e-3)
+        assertEquals("Recovered deltaAz must stay ~0°", 0.0, offset.deltaAzDeg, 1e-3)
+        assertEquals("Compensated Ha must recover 45.5°", 45.5, sensorAlt + offset.deltaAltDeg, 1e-3)
+
+        // Round-trip viewport <-> rotated camera image mapping (90° portrait mount)
+        val (vx, vy) = com.example.sensors.OpticalOffsetMath.mapImageToViewport(
+            imgX = 200f,
+            imgY = 140f,
+            imgWidth = 640,
+            imgHeight = 480,
+            rotationDeg = 90,
+            viewWidth = 1080f,
+            viewHeight = 1920f
+        )
+        val (rx, ry) = com.example.sensors.OpticalOffsetMath.mapViewportToImage(
+            vx = vx,
+            vy = vy,
+            imgWidth = 640,
+            imgHeight = 480,
+            rotationDeg = 90,
+            viewWidth = 1080f,
+            viewHeight = 1920f
+        )
+        assertEquals(200f, rx, 0.5f)
+        assertEquals(140f, ry, 0.5f)
+
+        // Detect bright star (Jupiter-like) against moderate light-pollution background (~40 luma)
+        val w = 120
+        val h = 120
+        val frame = ByteArray(w * h) { 40 }
+        // Place symmetric bright Gaussian-like star centered at (73.5, 51.0)
+        for (y in 47..55) {
+            for (x in 69..78) {
+                val dx = x - 73.5
+                val dy = y - 51.0
+                val distSq = dx * dx + dy * dy
+                if (distSq <= 12.0) {
+                    val v = (40.0 + 200.0 * kotlin.math.exp(-distSq / 3.0)).toInt().coerceIn(0, 255)
+                    frame[y * w + x] = v.toByte()
+                }
+            }
+        }
+        val det = com.example.sensors.OpticalOffsetMath.detectBrightCentroid(
+            luma = frame,
+            width = w,
+            height = h,
+            searchCenterX = 60f,
+            searchCenterY = 60f,
+            searchRadiusPx = 45f
+        )
+        assertNotNull("Bright star must be detected", det)
+        assertEquals(73.5f, det!!.imgX, 0.2f)
+        assertEquals(51.0f, det.imgY, 0.2f)
+        assertTrue("Confidence must be high", det.confidence > 0.7f)
+
+        // Blank cloudy/uniform sky must return null (no false lock)
+        val blankSky = ByteArray(w * h) { 45 }
+        val noLock = com.example.sensors.OpticalOffsetMath.detectBrightCentroid(
+            luma = blankSky,
+            width = w,
+            height = h,
+            searchCenterX = 60f,
+            searchCenterY = 60f,
+            searchRadiusPx = 45f
+        )
+        assertEquals(null, noLock)
+    }
+
+    @Test
+    fun manualAlmanacWorksheetMatchesInterceptMethodAndRoundTrips() {
+        val sight = SightRecord(
+            id = "s1",
+            userId = "nav1",
+            bodyId = "RIGEL",
+            bodyName = "Rigel",
+            limb = "CENTER",
+            almanacStandard = "USNO",
+            observedAtEpochMs = 1797790530000L, // 2026-12-20 18:15:30 UTC
+            sextantAltDeg = 42.0 + 15.5 / 60.0,
+            observedAltDeg = 42.0 + 14.4 / 60.0,
+            azimuthDeg = 212.5,
+            phoneLat = 37.7749,
+            phoneLon = -122.4194,
+            phoneLocationAvailable = true
+        )
+        val locked = com.example.navigation.ManualAlmanacWorksheet.lockedContextFromSight(
+            sight = sight,
+            assumedLatDeg = 37.7749,
+            assumedLonDeg = -122.4194
+        )
+        assertEquals(42.0 + 15.5 / 60.0, locked.haDeg, 1e-6)
+        assertEquals(42.0 + 14.4 / 60.0, locked.hoDeg, 1e-6)
+        assertEquals(212.5, locked.capturedAzDeg, 1e-6)
+
+        // Editable: body identity + star mode (SHA + GHA Aries), South dec near equator (-0° 30.0')
+        val input = com.example.navigation.ManualAlmanacInputs(
+            bodyId = "RIGEL",
+            bodyName = "Rigel",
+            limb = ObservedLimb.CENTER,
+            useStarSha = true,
+            shaDeg = 258,
+            shaMin = 40.0,
+            ghaAriesDeg = 100,
+            ghaAriesMin = 12.5,
+            vArcMin = 0.0,
+            decIsSouth = true,
+            decTableAbsDeg = 0,
+            decTableMin = 30.0,
+            dArcMin = -0.6
+        )
+        val (incPair, corrV, corrD) = com.example.navigation.ManualAlmanacWorksheet.computeIncrements(
+            bodyId = input.bodyId,
+            useStarSha = true,
+            utMin = locked.utMin,
+            utSec = locked.utSec,
+            vArcMin = input.vArcMin,
+            dArcMin = input.dArcMin
+        )
+        val filled = input.copy(
+            corrGhaDeg = incPair.first,
+            corrGhaMin = incPair.second,
+            corrVArcMin = corrV,
+            corrDArcMin = corrD
+        )
+        val res = com.example.navigation.ManualAlmanacWorksheet.calculate(filled, locked)
+
+        // GHA table = 258°40.0' + 100°12.5' = 358°52.5'
+        assertEquals(358.0 + 52.5 / 60.0, res.effectiveGhaTableDeg, 1e-4)
+        // Dec table must preserve South sign even when abs deg is 0!
+        assertEquals(-0.5, res.decTableSignedDeg, 1e-4)
+        assertTrue("Dec must stay South and become slightly more South with negative d", res.decTotalDeg < -0.5)
+
+        // Cross-check Hc and Zn against CelestialFixSolver verbatim using locked Ho & Lat/Lon
+        val (expectedLha, expectedHc, expectedZn) = CelestialFixSolver.computeHcAndZn(
+            latDeg = locked.latDeg,
+            lonDeg = locked.lonDeg,
+            ghaDeg = res.ghaTotalDeg,
+            decDeg = res.decTotalDeg
+        )
+        assertEquals(expectedLha, res.lhaDeg, 1e-6)
+        assertEquals(expectedHc, res.hcDeg, 1e-6)
+        assertEquals(expectedZn, res.znDeg, 1e-6)
+        assertEquals((locked.hoDeg - expectedHc) * 60.0, res.dOffsetNm, 1e-4)
+
+        // Encode/decode round-trip must stay compact and preserve every Almanac field
+        val encoded = com.example.navigation.ManualAlmanacWorksheet.encode(filled)
+        assertTrue("Encoded length must fit Firestore <= 600 chars", encoded.length <= 600)
+        val decoded = com.example.navigation.ManualAlmanacWorksheet.decode(encoded, sight)
+        assertNotNull("Decoded worksheet must not be null", decoded)
+        assertEquals("Rigel", decoded!!.bodyName)
+        assertEquals(true, decoded.decIsSouth)
+        assertEquals(0, decoded.decTableAbsDeg)
+        assertEquals(30.0, decoded.decTableMin, 0.05)
+        assertEquals(true, decoded.useStarSha)
+        assertEquals(258, decoded.shaDeg)
+        assertEquals(40.0, decoded.shaMin, 0.05)
+    }
+}

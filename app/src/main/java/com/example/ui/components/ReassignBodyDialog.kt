@@ -52,6 +52,7 @@ import kotlin.math.acos
 import kotlin.math.cos
 import kotlin.math.sin
 
+// One star or planet option with how close it was to where the camera pointed.
 private data class ReassignBodyCandidate(
     val body: CelestialBody,
     val hcDeg: Double,
@@ -60,6 +61,8 @@ private data class ReassignBodyCandidate(
     val deltaAltDeg: Double
 )
 
+// Popup that lets you switch a saved sight to a different star or planet.
+// It sorts the whole sky list so the closest match at that exact time appears at the top!
 @Composable
 fun ReassignBodyDialog(
     sight: SightRecord,
@@ -74,6 +77,8 @@ fun ReassignBodyDialog(
     val refLat = if (sight.phoneLocationAvailable) sight.phoneLat else assumedLatDeg
     val refLon = if (sight.phoneLocationAvailable) sight.phoneLon else assumedLonDeg
 
+    // Check where every star/planet in the catalog was at the sight's exact UTC time,
+    // and sort from closest to farthest from where you pointed.
     val rankedCandidates = remember(
         sight.id,
         sight.observedAtEpochMs,
@@ -117,6 +122,7 @@ fun ReassignBodyDialog(
     }
     var searchQuery by remember(sight.id) { mutableStateOf("") }
 
+    // Filter the sorted list as the user types a name, nickname, or star number.
     val filteredCandidates = remember(rankedCandidates, searchQuery) {
         val q = searchQuery.trim()
         if (q.isEmpty()) {

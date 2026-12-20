@@ -52,6 +52,7 @@ import androidx.credentials.CredentialManager
 import com.example.R
 import com.example.ui.components.AsyncDrawableImage
 
+// This is the welcome and sign-in screen. You must sign in with Google before using the app.
 @Composable
 fun AuthScreen(
     allowAutoSignIn: Boolean = true,
@@ -65,6 +66,7 @@ fun AuthScreen(
     var isAutoChecking by remember { mutableStateOf(allowAutoSignIn) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
+    // When this screen opens, try to log you back in automatically if you used the app before.
     LaunchedEffect(allowAutoSignIn) {
         if (!allowAutoSignIn) {
             isAutoChecking = false
@@ -176,6 +178,7 @@ fun AuthScreen(
                     )
                 }
 
+                // If something went wrong while signing in, show the error message inside a red box.
                 if (errorMessage != null) {
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer,
@@ -193,6 +196,7 @@ fun AuthScreen(
 
                 Spacer(modifier = Modifier.weight(1f, fill = false))
 
+                // The big "Sign in with Google" button that opens Google's account picker.
                 Button(
                     onClick = {
                         errorMessage = null
@@ -262,6 +266,7 @@ fun AuthScreen(
     }
 }
 
+// Draws one neat info card on the welcome screen with an icon, a title, and a short tip.
 @Composable
 private fun FeatureHighlightRow(
     icon: ImageVector,

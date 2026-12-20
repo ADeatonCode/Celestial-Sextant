@@ -59,6 +59,7 @@ import com.example.ui.components.RunningFixDiagram
 import com.example.ui.components.SightCorrectionDiagram
 import com.example.ui.components.ViewfinderHudDiagram
 
+// Tabs at the top of the Help screen so you can jump straight to one topic.
 private enum class HelpChapter(val label: String, val tag: String) {
     ALL("All Topics", "all"),
     QUICK_START("Quick Start", "quick_start"),
@@ -69,6 +70,7 @@ private enum class HelpChapter(val label: String, val tag: String) {
     CALIBRATION("Calibration & Glossary", "calibration")
 }
 
+// The illustrated instruction book inside the app with pictures, steps, Sun safety tips, and a word list.
 @Composable
 fun HelpScreen() {
     var selectedChapter by rememberSaveable { mutableStateOf(HelpChapter.ALL) }
@@ -149,7 +151,7 @@ fun HelpScreen() {
                 }
             }
 
-            // Chapter Quick-Jump Chips
+            // Row of topic buttons so you can read everything or just one chapter.
             item(key = "chapters") {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -530,6 +532,7 @@ fun HelpScreen() {
     }
 }
 
+// Reusable card with a little icon square, title, and subtitle for each Help chapter.
 @Composable
 private fun HelpSectionCard(
     icon: ImageVector,
@@ -589,6 +592,7 @@ private fun HelpSectionCard(
     }
 }
 
+// Draws one numbered step (circle number + short title + explanation).
 @Composable
 private fun StepRow(
     step: String,
@@ -633,6 +637,7 @@ private fun StepRow(
     }
 }
 
+// Draws a bold tip heading with a plain explanation underneath.
 @Composable
 private fun GuideBullet(
     label: String,
@@ -656,6 +661,7 @@ private fun GuideBullet(
     }
 }
 
+// Highlighted box that shows math formulas cleanly.
 @Composable
 private fun FormulaStrip(
     title: String,

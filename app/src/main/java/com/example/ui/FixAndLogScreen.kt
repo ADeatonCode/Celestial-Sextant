@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.outlined.Calculate
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DriveFileMove
 import androidx.compose.material.icons.outlined.Edit
@@ -49,6 +50,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -70,9 +72,12 @@ import com.example.almanac.ObservedLimb
 import com.example.data.FixSessionRecord
 import com.example.data.SightRecord
 import com.example.navigation.CelestialFixSolver
+import com.example.navigation.ManualAlmanacInputs
+import com.example.navigation.ManualAlmanacResult
 import com.example.ui.components.FarleyMotionControlCard
 import com.example.ui.components.FarleyWorksheetCard
 import com.example.ui.components.FixSessionDialog
+import com.example.ui.components.ManualAlmanacWorksheetDialog
 import com.example.ui.components.PlottingSheetCanvas
 import com.example.ui.components.ReassignBodyDialog
 import com.example.ui.theme.lopColorForIndex
@@ -87,6 +92,8 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+// The map & logbook screen! Shows your saved fix folders, draws your star lines
+// crossing on a compass map, and lists every sight you took so you can edit or delete it.
 @Composable
 fun FixAndLogScreen(
     liveState: LiveSextantUiState,
@@ -102,6 +109,7 @@ fun FixAndLogScreen(
     onAssignSightToFix: (String, String) -> Unit,
     onUpdateSightNotes: (String, String) -> Unit,
     onReassignSightBody: (SightRecord, CelestialBody, ObservedLimb) -> Unit,
+    onUpdateSightManualAlmanac: (SightRecord, ManualAlmanacInputs, ManualAlmanacResult) -> Unit,
     onDeleteSight: (String) -> Unit,
     onLogManualSight: (CelestialBody, ObservedLimb, Double, Double, String, Double) -> Unit
 ) {
@@ -110,6 +118,7 @@ fun FixAndLogScreen(
     var editingFixSession by remember { mutableStateOf<FixSessionRecord?>(null) }
     var editingSight by remember { mutableStateOf<SightRecord?>(null) }
     var reassigningSight by remember { mutableStateOf<SightRecord?>(null) }
+    var almanacSight by remember { mutableStateOf<SightRecord?>(null) }
 
     val utcFmt = remember {
         SimpleDateFormat("MMM dd • HH:mm:ss 'UTC'", Locale.US).apply {
@@ -120,6 +129,7 @@ fun FixAndLogScreen(
     val fixSolution = activeFixState.fixSolution
     val sightsInActiveFix = activeFixState.sightsInActiveFix
     val activeCount = sightsInActiveFix.count { it.includedInFix }
+    // Give each star line in the current fix its own matching color on the map and card list.
     val nightVisionRed = liveState.settings.nightVisionRed
     val lopColorBySightId = remember(fixSolution, nightVisionRed) {
         buildMap {
@@ -179,7 +189,7 @@ fun FixAndLogScreen(
                 }
             }
 
-            // Unlimited Named Fix Sessions Selector Bar
+            // Scrollable row of saved Fix Session folders (plus a button to start a new one).
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
@@ -263,7 +273,7 @@ fun FixAndLogScreen(
                 }
             }
 
-            // Celestial Fix Hero Card + Plotting Sheet
+            // Big hero card showing your solved Latitude & Longitude plus the compass plotting map.
             item {
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
@@ -438,7 +448,7 @@ fun FixAndLogScreen(
                 }
             }
 
-            // Stationary / Running Fix Controls + Assumed Position (LAT_A, LON_A)
+            // Controls for standing still vs. sailing along (Running Fix) and your starting guess spot.
             item {
                 FarleyMotionControlCard(
                     runningFix = activeFixState.runningFix,
@@ -452,7 +462,7 @@ fun FixAndLogScreen(
                 )
             }
 
-            // Collapsible Farley "Celestial Navigation in a Teacup" (p. 69) Equations Worksheet
+            // Expandable card showing Farley's step-by-step fix math.
             if (fixSolution != null) {
                 item {
                     FarleyWorksheetCard(fixSolution = fixSolution)
@@ -595,6 +605,7 @@ fun FixAndLogScreen(
                                 onToggleInFix = { onToggleSightInFix(sight) },
                                 onAssignToFix = { targetFixId -> onAssignSightToFix(sight.id, targetFixId) },
                                 onReassignBody = { reassigningSight = sight },
+                                onOpenAlmanacForm = { almanacSight = sight },
                                 onEditNotes = { editingSight = sight },
                                 onDelete = { onDeleteSight(sight.id) }
                             )
@@ -690,8 +701,24 @@ fun FixAndLogScreen(
             }
         )
     }
+
+    val currentAlmanac = almanacSight
+    if (currentAlmanac != null) {
+        ManualAlmanacWorksheetDialog(
+            sight = currentAlmanac,
+            assumedLatDeg = activeAssumedLat,
+            assumedLonDeg = activeAssumedLon,
+            onDismiss = { almanacSight = null },
+            onApply = { inputs, result ->
+                onUpdateSightManualAlmanac(currentAlmanac, inputs, result)
+                almanacSight = null
+            }
+        )
+    }
 }
 
+// One saved star/planet sight card with quick buttons to check it in/out of the fix,
+// move it, swap its body, open the Manual Almanac form, edit notes, or delete it.
 @Composable
 private fun SightRecordCard(
     sight: SightRecord,
@@ -702,6 +729,7 @@ private fun SightRecordCard(
     onToggleInFix: () -> Unit,
     onAssignToFix: (String) -> Unit,
     onReassignBody: () -> Unit,
+    onOpenAlmanacForm: () -> Unit,
     onEditNotes: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -769,6 +797,19 @@ private fun SightRecordCard(
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
+                            }
+                            if (sight.manualAlmanac.isNotBlank()) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = "MANUAL",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
                             }
                         }
                         Text(
@@ -915,6 +956,29 @@ private fun SightRecordCard(
                 )
             }
 
+            OutlinedButton(
+                onClick = onOpenAlmanacForm,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("open_almanac_form_${sight.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Calculate,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (sight.manualAlmanac.isNotBlank()) {
+                        "Edit Manual Almanac Form"
+                    } else {
+                        "Manual Almanac Form"
+                    },
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+
             if (sight.notes.isNotBlank()) {
                 Text(
                     text = "Note: ${sight.notes}",
@@ -926,6 +990,7 @@ private fun SightRecordCard(
     }
 }
 
+// Small label + value block inside each sight card.
 @Composable
 private fun DataCell(
     label: String,
@@ -946,6 +1011,7 @@ private fun DataCell(
     }
 }
 
+// Small colored key word shown under the compass plotting map.
 @Composable
 private fun LegendDot(label: String, color: androidx.compose.ui.graphics.Color) {
     Text(
@@ -955,6 +1021,7 @@ private fun LegendDot(label: String, color: androidx.compose.ui.graphics.Color) 
     )
 }
 
+// Popup box for typing in a sight by hand (for example from a real brass sextant).
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ManualSightDialog(
@@ -1059,6 +1126,7 @@ private fun ManualSightDialog(
     )
 }
 
+// Simple popup box to add or edit your own notes on a saved sight.
 @Composable
 private fun EditSightNotesDialog(
     sight: SightRecord,
@@ -1086,6 +1154,7 @@ private fun EditSightNotesDialog(
     )
 }
 
+// Finds the shortest distance in nautical miles between two spots on a round Earth.
 private fun haversineNm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
     val rNm = 3440.065
     val dLat = (lat2 - lat1) * PI / 180.0

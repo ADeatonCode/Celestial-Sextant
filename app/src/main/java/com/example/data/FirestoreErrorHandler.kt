@@ -7,6 +7,7 @@ import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 
+// Lists the kinds of actions we can do in the cloud database (add, change, delete, read).
 enum class OperationType(val value: String) {
     CREATE("create"),
     UPDATE("update"),
@@ -16,6 +17,7 @@ enum class OperationType(val value: String) {
     WRITE("write")
 }
 
+// Prints a clear bug report whenever saving or loading from the cloud database goes wrong.
 fun handleFirestoreError(
     exception: Throwable,
     operationType: OperationType,

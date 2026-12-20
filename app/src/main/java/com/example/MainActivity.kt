@@ -96,6 +96,7 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.launch
 
+// Lists the 5 main tabs you can tap at the bottom (or side on a tablet).
 enum class SextantTab(
     val route: String,
     val label: String,
@@ -109,16 +110,18 @@ enum class SextantTab(
     HELP("help", "Help", Icons.AutoMirrored.Filled.Help, Icons.AutoMirrored.Outlined.HelpOutline)
 }
 
+// This is where the Android app wakes up and starts drawing our screens.
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge() // Lets the app fill the whole screen, edge to edge.
         setContent {
             CelestialSextantAppRoot()
         }
     }
 }
 
+// The traffic cop at the top of the app: shows Sign-In if logged out, or the real app if logged in.
 @Composable
 fun CelestialSextantAppRoot() {
     val context = LocalContext.current
@@ -132,6 +135,7 @@ fun CelestialSextantAppRoot() {
     val auth = remember { Firebase.auth }
     var currentUser by remember { mutableStateOf(auth.currentUser) }
 
+    // Watches Firebase so the app knows right away if you sign in or sign out.
     DisposableEffect(auth) {
         val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
             currentUser = firebaseAuth.currentUser
@@ -142,6 +146,7 @@ fun CelestialSextantAppRoot() {
 
     val user = currentUser
     if (user == null) {
+        // Nobody is signed in yet, so show the Google sign-in screen.
         CelestialSextantTheme(nightVisionRed = false) {
             Box(modifier = Modifier.fillMaxSize()) {
                 AuthScreen(
@@ -158,6 +163,7 @@ fun CelestialSextantAppRoot() {
             }
         }
     } else {
+        // Someone is signed in! Build a fresh workspace just for their account ID.
         val uid = user.uid
         key(uid) {
             AuthenticatedSextantShell(
@@ -173,9 +179,8 @@ fun CelestialSextantAppRoot() {
 }
 
 /**
- * In-window Compose modal overlay for the first-launch Navigation Safety Disclaimer.
- * Renders directly inside MainActivity's window hierarchy (avoiding secondary Dialog
- * WindowManager SurfaceSyncGroup contention during cold startup).
+ * Safety warning popup shown the very first time you open the app.
+ * You have to tap "Accept" before using the sextant.
  */
 @Composable
 private fun NavigationDisclaimerOverlay(
@@ -250,6 +255,7 @@ private fun NavigationDisclaimerOverlay(
     }
 }
 
+// Holds the main app after you sign in: sets up the brain (ViewModel), sensors, GPS, and tab bar.
 @Composable
 private fun AuthenticatedSextantShell(
     currentUserId: String,
@@ -261,6 +267,7 @@ private fun AuthenticatedSextantShell(
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
+    // Create the app's brain (ViewModel) and plug in storage, settings, motion sensors, and GPS.
     val viewModel: SextantViewModel = viewModel(
         key = currentUserId,
         factory = viewModelFactory {
@@ -281,7 +288,7 @@ private fun AuthenticatedSextantShell(
         }
     )
 
-    // Lifecycle-aware hardware sensor & GPS listener management
+    // Turn GPS and tilt sensors ON when the app is open, and OFF when you switch away to save battery.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
@@ -316,7 +323,7 @@ private fun AuthenticatedSextantShell(
         }
     }
 
-    // Back from secondary tabs returns to Sextant viewfinder
+    // Pressing Android's Back button from another tab takes you back to the Sextant camera.
     if (activeTab != SextantTab.SEXTANT) {
         BackHandler { activeTab = SextantTab.SEXTANT }
     }
@@ -325,6 +332,7 @@ private fun AuthenticatedSextantShell(
 
     CelestialSextantTheme(nightVisionRed = liveState.settings.nightVisionRed) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            // Wide screens (like tablets) put the tabs on the left side; phones put them at the bottom.
             val useNavRail = maxWidth >= 680.dp
 
             Scaffold(
@@ -409,6 +417,8 @@ private fun AuthenticatedSextantShell(
                                 onCalibrateOnTarget = viewModel::calibrateOnKnownTarget,
                                 onResetOpticalCalibration = viewModel::resetOpticalCalibration,
                                 onCameraVerticalFovChanged = viewModel::updateCameraVerticalFov,
+                                onToggleOpticalLock = viewModel::toggleOpticalLock,
+                                onOpticalLockFrame = viewModel::onOpticalLockFrame,
                                 onPermissionsUpdated = viewModel::refreshLocationPermission
                             )
 
@@ -435,6 +445,7 @@ private fun AuthenticatedSextantShell(
                                 onAssignSightToFix = viewModel::assignSightToFix,
                                 onUpdateSightNotes = viewModel::updateSightNotes,
                                 onReassignSightBody = viewModel::reassignSightBody,
+                                onUpdateSightManualAlmanac = viewModel::updateSightManualAlmanac,
                                 onDeleteSight = viewModel::deleteSight,
                                 onLogManualSight = viewModel::logManualSight
                             )

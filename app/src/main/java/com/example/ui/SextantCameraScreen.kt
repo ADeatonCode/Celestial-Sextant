@@ -10,9 +10,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import java.util.concurrent.Executors
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -99,6 +101,9 @@ import com.example.almanac.AlmanacStandard
 import com.example.almanac.CelestialBody
 import com.example.almanac.ObservedLimb
 import com.example.sensors.BackCameraOrientationMath
+import com.example.sensors.OpticalFrameExtractor
+import com.example.sensors.OpticalLockState
+import com.example.sensors.OpticalOffsetMath
 import com.example.ui.components.AsyncDrawableImage
 import com.example.ui.components.DampingWaveformCanvas
 import com.example.ui.components.SextantReticleCanvas
@@ -110,6 +115,9 @@ import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+// The main live camera screen! Works like a digital sextant:
+// shows the sky through your back camera, overlays aiming crosshairs & star labels,
+// locks onto bright stars to cancel hand wobble, and lets you shoot sights.
 @Composable
 fun SextantCameraScreen(
     liveState: LiveSextantUiState,
@@ -125,6 +133,8 @@ fun SextantCameraScreen(
     onCalibrateOnTarget: (CelestialBody, ObservedLimb) -> Unit,
     onResetOpticalCalibration: () -> Unit,
     onCameraVerticalFovChanged: (Double) -> Unit,
+    onToggleOpticalLock: () -> Unit,
+    onOpticalLockFrame: (OpticalLockState) -> Unit,
     onPermissionsUpdated: () -> Unit
 ) {
     val context = LocalContext.current
@@ -175,7 +185,7 @@ fun SextantCameraScreen(
         cam.cameraControl.setZoomRatio(clamped)
     }
 
-    // Measure actual back-camera lens vertical FOV off the Main Thread for exact AR scale
+    // Ask the camera hardware how tall its view is in degrees so star labels line up with reality.
     LaunchedEffect(viewportWidthPx, viewportHeightPx, hasCameraPermission) {
         if (viewportWidthPx > 0 && viewportHeightPx > 0) {
             val fovDeg = withContext(Dispatchers.IO) {
@@ -203,8 +213,8 @@ fun SextantCameraScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // 1. Optical Viewfinder Viewport (CameraX preview and Reticle Canvas share exact bounds
-        // so the crosshair center (cx, cy) always aligns pixel-for-pixel with the lens optical axis)
+        // 1. Live camera picture and aiming crosshairs share the exact same box
+        // so the center crosshair always matches the true middle of the lens.
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -225,6 +235,12 @@ fun SextantCameraScreen(
         ) {
             if (hasCameraPermission) {
                 CameraXPreviewLayer(
+                    opticalLockEnabled = liveState.opticalLock.enabled,
+                    latestLiveState = liveState,
+                    zoomRatio = zoomRatio,
+                    viewportWidthPx = viewportWidthPx,
+                    viewportHeightPx = viewportHeightPx,
+                    onOpticalLockFrame = onOpticalLockFrame,
                     onCameraBound = { boundCamera = it },
                     modifier = Modifier.fillMaxSize()
                 )
@@ -252,9 +268,8 @@ fun SextantCameraScreen(
                 )
             }
 
-            // Live Optical Horizon Reticle HUD + AR Celestial Star/Body Overlay
-            // Uses fast calibrated tracking angles for lag-free AR projection & real Camera2 FOV.
-            // Once optically calibrated on a known body, hide all drawn AR body shapes and keep only labels.
+            // Draw the horizon bar, degree ladder, floating star labels, and lock-on box.
+            // Once you calibrate on a known star, we hide the drawn rings so only clean labels stay.
             val isOpticallyCalibrated = liveState.settings.isOpticallyCalibrated ||
                 abs(liveState.settings.indexErrorArcMin) > 0.05 ||
                 abs(liveState.settings.azimuthBiasDeg) > 0.05
@@ -269,6 +284,7 @@ fun SextantCameraScreen(
                 hideDrawnBodies = isOpticallyCalibrated,
                 zoomRatio = zoomRatio,
                 cameraVerticalFovDeg = liveState.cameraVerticalFovDeg,
+                opticalLock = liveState.opticalLock,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -399,6 +415,35 @@ fun SextantCameraScreen(
                             )
                         }
 
+                        if (hasCameraPermission) {
+                            val lockOn = liveState.opticalLock.enabled
+                            val lockedNow = lockOn && liveState.opticalLock.isLocked
+                            Surface(
+                                color = when {
+                                    lockedNow -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.95f)
+                                    lockOn -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
+                                    else -> MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onToggleOpticalLock() }
+                                    .testTag("hud_optical_lock_toggle")
+                            ) {
+                                Text(
+                                    text = if (lockedNow) "LOCKED" else if (lockOn) "LOCK…" else "LOCK",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (lockOn) FontWeight.Bold else FontWeight.Medium,
+                                    color = when {
+                                        lockedNow -> MaterialTheme.colorScheme.secondary
+                                        lockOn -> MaterialTheme.colorScheme.primary
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+
                         Surface(
                             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
                             shape = RoundedCornerShape(10.dp),
@@ -483,10 +528,20 @@ fun SextantCameraScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
+                            val opticalActive = liveState.opticalLock.enabled && liveState.opticalLock.isLocked
+                            val haDisplayDeg = if (opticalActive) {
+                                liveState.opticalLock.compensatedAltDeg
+                            } else {
+                                liveState.altitudeCorrection.apparentAltDeg
+                            }
                             HudMetric(
-                                label = "Ha DAMPED",
-                                value = AlmanacEngine.formatDegMin(liveState.altitudeCorrection.apparentAltDeg),
-                                highlight = MaterialTheme.colorScheme.onSurface
+                                label = if (opticalActive) "Ha LOCKED" else "Ha DAMPED",
+                                value = AlmanacEngine.formatDegMin(haDisplayDeg),
+                                highlight = if (opticalActive) {
+                                    MaterialTheme.colorScheme.secondary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                }
                             )
                             HudMetric(
                                 label = "Ho CORR",
@@ -683,8 +738,8 @@ fun SextantCameraScreen(
             }
         }
 
-        // 2. Bottom Instrument Control Deck (cleanly below viewfinder so camera optical center is preserved;
-        // locks to the exact same height in Align mode so the HUD & crosshairs never shift by a single pixel)
+        // 2. Bottom control bar tucked cleanly below the camera window.
+        // Keeps the same height in Align mode so the crosshair never jumps up or down.
         val lockedAlignHeightModifier = if (showAlignDialog && normalDeckHeightPx > 0) {
             Modifier.height(with(density) { normalDeckHeightPx.toDp() })
         } else {
@@ -1035,12 +1090,13 @@ fun SextantCameraScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             val targetName = liveState.selectedBody.displayName(liveState.settings.almanacStandard)
+                            val shootPrefix = when {
+                                liveState.opticalLock.enabled -> "Lock"
+                                liveState.settings.almanacStandard == AlmanacStandard.IMCCE -> "Viser"
+                                else -> "Shoot"
+                            }
                             Text(
-                                text = if (liveState.settings.almanacStandard == AlmanacStandard.IMCCE) {
-                                    "Viser $targetName ($sightCount)"
-                                } else {
-                                    "Shoot $targetName ($sightCount)"
-                                },
+                                text = "$shootPrefix $targetName ($sightCount)",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.labelLarge,
@@ -1355,6 +1411,7 @@ private fun AlignOnTargetBottomDeck(
     }
 }
 
+// Friendly popup explaining how to wake up the phone compass with a figure-8 wave.
 @Composable
 private fun CompassCalibrationDialog(
     liveState: LiveSextantUiState,
@@ -1395,6 +1452,7 @@ private fun CompassCalibrationDialog(
     )
 }
 
+// Reads the back camera's lens specs from Android to calculate its real vertical field of view.
 private fun readBackCameraVerticalFovDeg(
     context: Context,
     viewWidthPx: Float,
@@ -1427,6 +1485,7 @@ private fun readBackCameraVerticalFovDeg(
     }
 }
 
+// Small label + number readout inside the top camera telemetry bar.
 @Composable
 private fun HudMetric(label: String, value: String, highlight: Color) {
     Column(horizontalAlignment = Alignment.Start) {
@@ -1443,6 +1502,7 @@ private fun HudMetric(label: String, value: String, highlight: Color) {
     }
 }
 
+// Quick tap button for choosing a shake-smoothing strength (Calm / Deck / Swell).
 @Composable
 private fun DampingPresetChip(
     label: String,
@@ -1475,13 +1535,27 @@ private fun DampingPresetChip(
     }
 }
 
+// Connects Android's CameraX live video stream to the screen.
+// When Optical Lock is turned on, it also scans each frame for the brightest star dot!
 @Composable
 private fun CameraXPreviewLayer(
+    opticalLockEnabled: Boolean,
+    latestLiveState: LiveSextantUiState,
+    zoomRatio: Float,
+    viewportWidthPx: Int,
+    viewportHeightPx: Int,
+    onOpticalLockFrame: (OpticalLockState) -> Unit,
     onCameraBound: (Camera?) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val currentLiveState by rememberUpdatedState(latestLiveState)
+    val currentZoom by rememberUpdatedState(zoomRatio)
+    val currentViewW by rememberUpdatedState(viewportWidthPx)
+    val currentViewH by rememberUpdatedState(viewportHeightPx)
+    val currentCallback by rememberUpdatedState(onOpticalLockFrame)
+
     val previewView = remember {
         PreviewView(context).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
@@ -1489,9 +1563,16 @@ private fun CameraXPreviewLayer(
         }
     }
     var providerRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
 
-    // Wait for initial window frame commit before initializing CameraX so SurfaceSyncGroup never stalls
-    LaunchedEffect(lifecycleOwner) {
+    DisposableEffect(Unit) {
+        onDispose {
+            analyzerExecutor.shutdown()
+        }
+    }
+
+    // Wait one tiny frame before starting the camera so the screen never stalls on launch.
+    LaunchedEffect(lifecycleOwner, opticalLockEnabled) {
         withFrameNanos { }
         try {
             val cameraProvider = withContext(Dispatchers.IO) {
@@ -1502,11 +1583,147 @@ private fun CameraXPreviewLayer(
                 it.surfaceProvider = previewView.surfaceProvider
             }
             cameraProvider.unbindAll()
-            val camera = cameraProvider.bindToLifecycle(
-                lifecycleOwner,
-                CameraSelector.DEFAULT_BACK_CAMERA,
-                preview
-            )
+
+            val camera = if (opticalLockEnabled) {
+                var reusableLuma: ByteArray? = null
+                var hadLock = false
+                var lastNormX = 0.5f
+                var lastNormY = 0.5f
+                var lastEmitMs = 0L
+
+                val analysis = ImageAnalysis.Builder()
+                    .setTargetResolution(android.util.Size(640, 480))
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                    .build()
+                analysis.setAnalyzer(analyzerExecutor) { imageProxy ->
+                    try {
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastEmitMs < 55L) return@setAnalyzer
+                        val viewW = currentViewW.toFloat()
+                        val viewH = currentViewH.toFloat()
+                        if (viewW < 32f || viewH < 32f) return@setAnalyzer
+
+                        val live = currentLiveState
+                        val imgW = imageProxy.width
+                        val imgH = imageProxy.height
+                        val rotDeg = imageProxy.imageInfo.rotationDegrees
+
+                        val luma = OpticalFrameExtractor.copyLumaPlane(imageProxy, reusableLuma)
+                        reusableLuma = luma
+
+                        // Look in a small tight circle if we already locked onto the star,
+                        // or a wider circle around the crosshair while still hunting for it.
+                        val searchCenterViewX = if (hadLock) lastNormX * viewW else viewW / 2f
+                        val searchCenterViewY = if (hadLock) lastNormY * viewH else viewH / 2f
+                        val (imgSearchX, imgSearchY) = OpticalOffsetMath.mapViewportToImage(
+                            vx = searchCenterViewX,
+                            vy = searchCenterViewY,
+                            imgWidth = imgW,
+                            imgHeight = imgH,
+                            rotationDeg = rotDeg,
+                            viewWidth = viewW,
+                            viewHeight = viewH
+                        )
+                        val minImgDim = minOf(imgW, imgH).toFloat()
+                        val gateRadiusPx = if (hadLock) minImgDim * 0.16f else minImgDim * 0.24f
+                        val aperturePx = if (live.selectedBody.hasDiskLimb) 20 else 10
+
+                        val det = OpticalOffsetMath.detectBrightCentroid(
+                            luma = luma,
+                            width = imgW,
+                            height = imgH,
+                            searchCenterX = imgSearchX,
+                            searchCenterY = imgSearchY,
+                            searchRadiusPx = gateRadiusPx,
+                            apertureRadiusPx = aperturePx
+                        )
+
+                        lastEmitMs = nowMs
+                        if (det == null) {
+                            hadLock = false
+                            currentCallback(
+                                OpticalLockState(
+                                    enabled = true,
+                                    isLocked = false,
+                                    timestampMs = nowMs
+                                )
+                            )
+                            return@setAnalyzer
+                        }
+
+                        val (vx, vy) = OpticalOffsetMath.mapImageToViewport(
+                            imgX = det.imgX,
+                            imgY = det.imgY,
+                            imgWidth = imgW,
+                            imgHeight = imgH,
+                            rotationDeg = rotDeg,
+                            viewWidth = viewW,
+                            viewHeight = viewH
+                        )
+                        val normX = (vx / viewW).coerceIn(0f, 1f)
+                        val normY = (vy / viewH).coerceIn(0f, 1f)
+
+                        val effZoom = currentZoom.coerceIn(1f, 12f)
+                        val zoomedVFov = live.cameraVerticalFovDeg.coerceIn(20.0, 110.0) / effZoom
+                        val pxPerDeg = viewH / zoomedVFov
+                        val offset = OpticalOffsetMath.computeAngularOffset(
+                            dxPx = vx - viewW / 2f,
+                            dyPx = vy - viewH / 2f,
+                            pxPerDeg = pxPerDeg,
+                            rollDeg = live.sensor.rollDeg,
+                            sensorAltDeg = live.sensor.fusedAltitudeDeg
+                        )
+
+                        val fastMotion = live.sensor.angularSpeedDegPerSec > 8.0 ||
+                            offset.totalOffsetDeg > zoomedVFov * 0.35
+
+                        val compAlt = (live.sensor.fusedAltitudeDeg + live.micrometerTrimDeg + offset.deltaAltDeg)
+                            .coerceIn(-89.5, 89.5)
+                        val compAz = BackCameraOrientationMath.normalizeAzimuth(
+                            live.sensor.trackingAzimuthDeg + offset.deltaAzDeg
+                        )
+
+                        hadLock = true
+                        lastNormX = normX
+                        lastNormY = normY
+
+                        currentCallback(
+                            OpticalLockState(
+                                enabled = true,
+                                isLocked = true,
+                                screenNormX = normX,
+                                screenNormY = normY,
+                                deltaAltDeg = offset.deltaAltDeg,
+                                deltaAzDeg = offset.deltaAzDeg,
+                                totalOffsetDeg = offset.totalOffsetDeg,
+                                compensatedAltDeg = compAlt,
+                                compensatedAzDeg = compAz,
+                                confidence = det.confidence,
+                                angularSpeedDegPerSec = live.sensor.angularSpeedDegPerSec,
+                                frameRejectedFastMotion = fastMotion,
+                                timestampMs = nowMs,
+                                lockedBodyId = live.selectedBody.id
+                            )
+                        )
+                    } finally {
+                        imageProxy.close()
+                    }
+                }
+
+                cameraProvider.bindToLifecycle(
+                    lifecycleOwner,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    analysis
+                )
+            } else {
+                cameraProvider.bindToLifecycle(
+                    lifecycleOwner,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview
+                )
+            }
             onCameraBound(camera)
         } catch (_: Exception) {
             onCameraBound(null)

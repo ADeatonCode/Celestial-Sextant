@@ -2,7 +2,7 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Precision Marine Bridge & Brass Observatory Palette (Day/Twilight Dark Bridge)
+// Colors used for the normal dark "ship bridge" look so the screen isn't too bright outdoors at night.
 val AbyssalNavy = Color(0xFF071019)
 val PelagicSlate = Color(0xFF0E1B2A)
 val BridgeSurface = Color(0xFF132436)
@@ -23,7 +23,7 @@ val MaritimeMist = Color(0xFFA7B8C9)
 val SignalCoral = Color(0xFFFF6B5B)
 val SignalCoralContainer = Color(0xFF471612)
 
-// Authentic Marine Red Night-Vision Mode (Preserves scotopic night vision on deck)
+// Deep red colors for night-vision mode. Red light helps your eyes stay adjusted to the dark sky!
 val NightRedBackground = Color(0xFF0A0202)
 val NightRedSurface = Color(0xFF160404)
 val NightRedSurfaceElevated = Color(0xFF240707)
@@ -59,6 +59,8 @@ val NightVisionLopPalette: List<Color> = listOf(
     Color(0xFFFF9E80)
 )
 
+// Picks a bright, easy-to-tell-apart color for each star/planet line on the plotting chart.
+// Loops back to the start if there are more than 8 sights.
 fun lopColorForIndex(index: Int, nightVisionRed: Boolean): Color {
     val palette = if (nightVisionRed) NightVisionLopPalette else LopChartPalette
     val safeIdx = ((index % palette.size) + palette.size) % palette.size

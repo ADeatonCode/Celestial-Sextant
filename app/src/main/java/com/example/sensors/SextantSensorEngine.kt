@@ -21,6 +21,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+// Tells the user how trustworthy the phone's built-in compass is right now.
+// If it's low, waving the phone in a figure-8 usually wakes it up.
 enum class CompassAccuracy(val shortLabel: String, val needsFigureEight: Boolean) {
     UNKNOWN("MAG —", false),
     UNRELIABLE("MAG CAL", true),
@@ -29,6 +31,7 @@ enum class CompassAccuracy(val shortLabel: String, val needsFigureEight: Boolean
     HIGH("MAG OK", false);
 
     companion object {
+        // Turns Android's number code into one of our easy labels above.
         fun fromSensorStatus(status: Int): CompassAccuracy = when (status) {
             SensorManager.SENSOR_STATUS_ACCURACY_HIGH -> HIGH
             SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM -> MEDIUM
@@ -39,6 +42,8 @@ enum class CompassAccuracy(val shortLabel: String, val needsFigureEight: Boolean
     }
 }
 
+// Where the back camera is pointing in 3D space:
+// height above the horizon, true compass direction, and sideways tilt (roll).
 data class BackCameraPose(
     val altitudeDeg: Double,
     val azimuthDeg: Double,
@@ -46,32 +51,32 @@ data class BackCameraPose(
 )
 
 /**
- * Pure-Kotlin 3D coordinate transforms & velocity-adaptive dampening math for
- * Android portrait back-camera optical sighting (optical axis = device -Z).
+ * Simple 3D direction math for pointing the back camera at the sky.
+ * Also includes smart smoothing so the sky guide moves fast when you turn
+ * and stays calm when your hands are holding still.
  */
 object BackCameraOrientationMath {
+    // Number we multiply by to turn radians into degrees.
     private const val RAD_TO_DEG = 180.0 / PI
 
     /**
-     * Extracts back-camera Altitude, True Azimuth, and Horizon Roll directly from a
-     * row-major 3x3 Android Device->World(ENU) rotation matrix [rMat].
-     *
-     * Device coordinates: +X right, +Y top, +Z out of front screen, -Z out of back camera.
-     * World coordinates:  East (row 0), Magnetic North (row 1), Up (row 2).
+     * Reads where the back camera is aiming out of Android's 3x3 tilt grid.
+     * Turns magnetic north into true north by adding your area's declination.
      */
     fun extractFromRotationMatrix(
         rMat: FloatArray,
         magneticDeclinationDeg: Double
     ): BackCameraPose {
         require(rMat.size >= 9) { "Rotation matrix must have at least 9 elements" }
-        // Transform back-camera optical axis v_device = (0, 0, -1) to World ENU
+        // Point straight out the back camera lens and ask where it hits East, North, and Up.
         val east = -rMat[2].toDouble()
         val north = -rMat[5].toDouble()
         val up = -rMat[8].toDouble()
 
         val altitudeDeg = (asin(up.coerceIn(-1.0, 1.0)) * RAD_TO_DEG).coerceIn(-89.5, 89.5)
 
-        // Horizontal heading of back camera (-Z); near exact zenith fall back to -Y axis
+        // Find the compass direction of the back camera. If aiming almost straight up,
+        // use the bottom edge of the phone so the compass doesn't spin wildly.
         val horizMag = hypot(east, north)
         val magAzimuthDeg = if (horizMag > 1e-4) {
             atan2(east, north) * RAD_TO_DEG
@@ -80,9 +85,7 @@ object BackCameraOrientationMath {
         }
         val trueAzimuthDeg = normalizeAzimuth(magAzimuthDeg + magneticDeclinationDeg)
 
-        // Horizon roll: positive when top of phone tilts clockwise (right edge goes down)
-        // World Up projected onto device +X is rMat[6], onto device +Y is rMat[7].
-        // When tilted clockwise by +phi, rMat[6] = -sin(phi)*cos(alt), rMat[7] = +cos(phi)*cos(alt).
+        // Check if the phone is leaning left or right (positive = tilted clockwise).
         val rollDeg = (atan2(-rMat[6].toDouble(), rMat[7].toDouble()) * RAD_TO_DEG).coerceIn(-90.0, 90.0)
 
         return BackCameraPose(
@@ -93,13 +96,8 @@ object BackCameraOrientationMath {
     }
 
     /**
-     * Extracts back-camera pitch altitude and clockwise horizon roll directly from
-     * accelerometer proper-acceleration vector (ax, ay, az) pointing toward World Up.
-     *
-     * When the back camera (-Z) pitches UP toward the sky, the front screen (+Z) faces
-     * slightly downward, so az < 0 -> atan2(-az, sqrt(ax^2 + ay^2)) > 0.
-     * When the phone tilts clockwise (top to right), +X points slightly down, so
-     * ax < 0 -> atan2(-ax, ay) > 0.
+     * Backup way to find tilt up/down and sideways roll using just gravity
+     * (from the phone's accelerometer, like a digital bubble level).
      */
     fun extractPitchAndRollFromGravity(
         ax: Double,
@@ -113,11 +111,10 @@ object BackCameraOrientationMath {
     }
 
     /**
-     * Velocity-adaptive (motion-gated) dampening time constant:
-     * - While panning/slewing fast (high angular speed or large tracking gap), drops tau to ~0.08s
-     *   so the sky display stays responsive with zero lag.
-     * - Once holding steady on target, smoothly engages full user tau (0.15s..3.5s) to suppress
-     *   hand tremor and vessel swell symmetrically around true gravity/compass with zero DC drift.
+     * Smart shock-absorber math:
+     * - When you swing the phone fast, smoothing drops way down so the screen keeps up.
+     * - When you hold still on a star, full smoothing kicks in to calm shaky hands
+     *   and gentle boat rocking without dragging the reading away from true level.
      */
     fun computeAdaptiveTauSec(
         userTauSec: Double,
@@ -134,8 +131,8 @@ object BackCameraOrientationMath {
     }
 
     /**
-     * Computes actual portrait vertical FOV in degrees for a Camera2 back sensor displayed
-     * inside a PreviewView using FILL_CENTER scaling.
+     * Figures out how many degrees tall the sky looks through your phone's back lens.
+     * That way the overlay dots line up with the real stars on camera.
      */
     fun computeVerticalFovDeg(
         sensorWidthMm: Float,
@@ -162,10 +159,10 @@ object BackCameraOrientationMath {
             val viewAspect = (viewHeightPx / viewWidthPx).toDouble()
             val sensorAspect = sensorVertMm / sensorHorizMm
             if (viewAspect >= sensorAspect) {
-                // Tall viewport: FILL_CENTER preserves full vertical sensor span and crops sides
+                // Tall screen: we see the full height of the camera chip, cropped on the sides.
                 sensorVertMm
             } else {
-                // Wider viewport: FILL_CENTER preserves horizontal span and crops top/bottom
+                // Wider screen: we see the full width of the camera chip, cropped top and bottom.
                 sensorHorizMm * viewAspect
             }
         } else {
@@ -176,12 +173,14 @@ object BackCameraOrientationMath {
         return vFovDeg.coerceIn(20.0, 110.0)
     }
 
+    // Keeps any compass angle inside 0° to 360° (no -10° or 370°).
     fun normalizeAzimuth(deg: Double): Double {
         var a = deg % 360.0
         if (a < 0.0) a += 360.0
         return a
     }
 
+    // Finds the shortest turn between two compass angles (between -180° and +180°).
     fun wrapSignedDegrees(delta: Double): Double {
         var d = delta % 360.0
         if (d > 180.0) d -= 360.0
@@ -190,6 +189,7 @@ object BackCameraOrientationMath {
     }
 }
 
+// All live sensor readings bundled together for the screen to show.
 data class SensorTelemetry(
     val rawAltitudeDeg: Double = 0.0,
     val fusedAltitudeDeg: Double = 0.0,
@@ -214,11 +214,10 @@ data class SensorTelemetry(
 )
 
 /**
- * Hardware 9-DOF Rotation-Vector + Accelerometer + Gyroscope + Magnetometer sensor fusion engine
- * with zero-drift velocity-adaptive swell & hand-tremor dampening.
- *
- * Uses true 3D back-camera (-Z) vector projection to prevent 180° azimuth inversion, inverted pitch,
- * and zenith gimbal lock, while splitting fast AR viewfinder tracking from steady-hold dampening.
+ * Listens to the phone's built-in tilt, spin, gravity, and compass sensors.
+ * Combines them into two steady streams:
+ *  1) Fast tracking so the AR star dots never lag while you move.
+ *  2) Smooth damped readings so hand shake doesn't ruin your height shot.
  */
 class SextantSensorEngine(context: Context) : SensorEventListener {
 
@@ -247,7 +246,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
     @Volatile
     private var compassAccuracy: CompassAccuracy = CompassAccuracy.UNKNOWN
 
-    // Hardware sensor sample buffers
+    // Scratch arrays that hold the latest raw readings from each hardware chip.
     private val gravity = FloatArray(3)
     private val geomagnetic = FloatArray(3)
     private val rotMatrix = FloatArray(9)
@@ -259,46 +258,49 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
     private var lastGyroTimestampNs: Long = 0L
     private var lastUpdateTimestampNs: Long = 0L
 
-    // Instantaneous and smoothed 3D rotation rate (deg/s) for velocity-adaptive dampening
+    // How fast you are currently turning the phone (degrees per second).
     private var smoothedAngularSpeedDegPerSec: Double = 0.0
 
-    // Raw / fused pose state (all unbiased True North & true back-camera pitch)
+    // Latest un-smoothed readings from the sensors.
     private var latestRawAccelAltDeg: Double = 0.0
     private var fusedAltDeg: Double = 0.0
     private var fusedRollDeg: Double = 0.0
     private var fusedAzimuthDeg: Double = 0.0
 
-    // Fast AR tracking state (minimal lag while panning, light tremor smoothing when still)
+    // Fast path used to draw the sky overlay smoothly while panning.
     private var trackingAltDeg: Double = 0.0
     private var trackingRollDeg: Double = 0.0
     private var trackingAzimuthDeg: Double = 0.0
 
-    // Adaptive damped sighting state (zero DC bias around fused gravity/compass vector)
+    // Calm, smoothed path used when taking the actual sextant reading.
     private var dampedAltDeg: Double = 0.0
     private var dampedAzimuthDeg: Double = 0.0
     private var filterInitialized = false
     private var azInitialized = false
 
-    // Ring buffers for stability RMS jitter and live raw-vs-damped waveform display
+    // Short rolling lists for measuring hand steadiness and drawing the wiggle graph.
     private val stabilityWindow = ArrayDeque<Double>(40)
     private val rawWave = ArrayDeque<Float>(60)
     private val dampedWave = ArrayDeque<Float>(60)
     private var lastEmitNs: Long = 0L
 
-    // Dedicated background thread so 200Hz hardware sensor callbacks never stall the Main Looper
+    // Runs sensor math on its own helper lane so the screen stays buttery smooth.
     private var sensorThread: HandlerThread? = null
     private var sensorHandler: Handler? = null
     private var isStarted: Boolean = false
 
+    // Lets the user pick how strong the shake-smoothing should be (in seconds).
     fun setDampingTau(tauSec: Double) {
         dampingTauSec = tauSec.coerceIn(0.15, 3.5)
         _telemetry.value = _telemetry.value.copy(dampingTauSec = dampingTauSec)
     }
 
+    // Stores the local gap between Magnetic North and True North.
     fun setMagneticDeclination(declinationDeg: Double) {
         magneticDeclinationDeg = declinationDeg.coerceIn(-45.0, 45.0)
     }
 
+    // Turns on the phone sensors on a background lane.
     @Synchronized
     fun start() {
         if (isStarted) return
@@ -330,6 +332,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         }
     }
 
+    // Turns off the sensors and cleans up the background lane to save battery.
     @Synchronized
     fun stop() {
         if (!isStarted) return
@@ -349,6 +352,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         }
     }
 
+    // Android calls this whenever the compass accuracy gets better or worse.
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
         if (sensor == null) return
         if (sensor.type == Sensor.TYPE_MAGNETIC_FIELD ||
@@ -359,6 +363,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         }
     }
 
+    // Routes each fresh sensor chip update to its own helper below.
     override fun onSensorChanged(event: SensorEvent) {
         when (event.sensor.type) {
             Sensor.TYPE_ROTATION_VECTOR -> handleRotationVector(event)
@@ -368,6 +373,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         }
     }
 
+    // Handles Android's best all-in-one tilt+compass sensor.
     private fun handleRotationVector(event: SensorEvent) {
         SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
         val pose = BackCameraOrientationMath.extractFromRotationMatrix(rotMatrix, magneticDeclinationDeg)
@@ -378,7 +384,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
             compassAccuracy = CompassAccuracy.fromSensorStatus(event.accuracy)
         }
 
-        // If no accelerometer is present, fall back to rotation vector for raw trace
+        // If the phone doesn't have a separate gravity sensor, use this for the raw graph line.
         if (!hasGravitySample) {
             latestRawAccelAltDeg = pose.altitudeDeg
         }
@@ -390,13 +396,14 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         stepFiltersAndEmit(event.timestamp)
     }
 
+    // Measures how fast the phone is spinning so our smart smoothing knows if you are panning.
     private fun handleGyroscope(event: SensorEvent) {
         val wx = event.values[0].toDouble()
         val wy = event.values[1].toDouble()
         val wz = event.values[2].toDouble()
 
         val speedDegPerSec = sqrt(wx * wx + wy * wy + wz * wz) * RAD_TO_DEG
-        // Fast attack so panning immediately lowers lag, medium decay so brief pauses don't flicker
+        // React fast when you start moving, and calm down gradually when you stop.
         val speedAlpha = if (speedDegPerSec > smoothedAngularSpeedDegPerSec) 0.35 else 0.12
         smoothedAngularSpeedDegPerSec += speedAlpha * (speedDegPerSec - smoothedAngularSpeedDegPerSec)
 
@@ -408,11 +415,9 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         lastGyroTimestampNs = event.timestamp
         if (dt <= 0.0 || dt > 0.5) return
 
-        // Only integrate gyro directly when hardware TYPE_ROTATION_VECTOR is absent/stale
+        // Backup: only add up gyro spin directly if the main rotation sensor is missing or quiet.
         val usingFallbackFusion = !hasRotationSample || (event.timestamp - lastRotationVectorNs) > 250_000_000L
         if (usingFallbackFusion && filterInitialized) {
-            // Sign-matched with BackCameraOrientationMath.extractPitchAndRollFromGravity:
-            // +wx pitches back camera (-Z) upward; -wz rolls phone clockwise.
             val pitchRateDegPerSec = wx * RAD_TO_DEG
             val rollRateDegPerSec = -wz * RAD_TO_DEG
             fusedAltDeg = (fusedAltDeg + pitchRateDegPerSec * dt).coerceIn(-89.5, 89.5)
@@ -420,6 +425,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         }
     }
 
+    // Saves the latest compass/magnetic field sample and updates accuracy badge.
     private fun handleMagnetometer(event: SensorEvent) {
         System.arraycopy(event.values, 0, geomagnetic, 0, 3)
         hasMagSample = true
@@ -428,6 +434,8 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         }
     }
 
+    // Reads which way gravity pulls. If the main rotation sensor is working, this just
+    // draws the wiggly "raw" line; otherwise it acts as the backup tilt sensor.
     private fun handleAccelerometer(event: SensorEvent) {
         val ax = event.values[0].toDouble()
         val ay = event.values[1].toDouble()
@@ -441,11 +449,11 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         val (rawAltDeg, rawRollDeg) = BackCameraOrientationMath.extractPitchAndRollFromGravity(ax, ay, az)
         latestRawAccelAltDeg = rawAltDeg
 
-        // If hardware TYPE_ROTATION_VECTOR is actively driving pose, accelerometer only feeds raw trace
+        // Let the main rotation sensor stay in charge when it's sending fresh updates.
         val rotationVectorActive = hasRotationSample && (event.timestamp - lastRotationVectorNs) <= 250_000_000L
         if (rotationVectorActive) return
 
-        // Fallback complementary fusion when device lacks TYPE_ROTATION_VECTOR
+        // Backup blending when the phone lacks a built-in rotation sensor.
         val dt = if (lastUpdateTimestampNs == 0L) {
             0.02
         } else {
@@ -453,7 +461,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         }
 
         if (gyroscope == null) {
-            // Estimate angular speed from accelerometer pitch change if gyro absent
+            // Guess turn speed from how fast gravity tilt is changing.
             val estSpeed = abs(rawAltDeg - fusedAltDeg) / dt
             smoothedAngularSpeedDegPerSec += 0.2 * (estSpeed - smoothedAngularSpeedDegPerSec)
         }
@@ -463,7 +471,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
             fusedRollDeg = rawRollDeg
         } else {
             val gyroTrust = if (gyroscope != null) {
-                // Fast gravity re-anchor (0.45s) prevents gyro drift while smoothing linear accel spikes
+                // Blend mostly gyro for smoothness, with gravity gently pulling it back to true level.
                 0.45 / (0.45 + dt)
             } else {
                 0.0
@@ -480,6 +488,8 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         stepFiltersAndEmit(event.timestamp)
     }
 
+    // Updates both the fast AR overlay angles and the extra-calm sextant reading,
+    // then sends a fresh bundle to the screen about 30 times every second.
     private fun stepFiltersAndEmit(timestampNs: Long) {
         val dt = if (lastUpdateTimestampNs == 0L) {
             0.02
@@ -500,7 +510,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
             azInitialized = true
         }
 
-        // Compute angular gap between live fused orientation and damped state
+        // Measure how far apart the live angle and the smoothed angle are.
         val altErrorDeg = fusedAltDeg - dampedAltDeg
         val azErrorDeg = BackCameraOrientationMath.wrapSignedDegrees(fusedAzimuthDeg - dampedAzimuthDeg)
         val combinedErrorDeg = hypot(altErrorDeg, azErrorDeg * 0.65)
@@ -511,7 +521,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
             trackingErrorDeg = combinedErrorDeg
         )
 
-        // Path 1: Fast AR Viewfinder Tracking (0.05s while slewing, 0.20s light tremor smoothing when steady)
+        // Lane 1: Fast tracking for the star dots on the camera screen.
         val trackTau = if (isSlewing) 0.05 else 0.20
         val trackAlpha = dt / (trackTau + dt)
         trackingAltDeg += trackAlpha * (fusedAltDeg - trackingAltDeg)
@@ -521,19 +531,19 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
             trackingAzimuthDeg = BackCameraOrientationMath.normalizeAzimuth(trackingAzimuthDeg + trackAlpha * dTrackAz)
         }
 
-        // Path 2: Adaptive Dampened Sighting Filter (full user tau when holding steady, zero DC bias)
+        // Lane 2: Extra-calm smoothing for taking a steady reading.
         val dampAlpha = dt / (effectiveTau + dt)
         dampedAltDeg += dampAlpha * altErrorDeg
         if (azInitialized) {
             dampedAzimuthDeg = BackCameraOrientationMath.normalizeAzimuth(dampedAzimuthDeg + dampAlpha * azErrorDeg)
         }
 
-        // Track RMS pitch stability over sliding window (in arcminutes)
+        // Keep the last 30 height samples to measure how shaky the phone is (in arcminutes).
         if (stabilityWindow.size >= 30) stabilityWindow.removeFirst()
         stabilityWindow.addLast(dampedAltDeg)
         val jitterArcMin = computeRmsArcMin(stabilityWindow)
 
-        // Emit at ~30 Hz for smooth HUD & AR canvas rendering without main-thread churn
+        // Only push updates to the screen ~30 times per second so the app stays fast and smooth.
         if (timestampNs - lastEmitNs >= 33_000_000L) {
             lastEmitNs = timestampNs
             if (rawWave.size >= 60) rawWave.removeFirst()
@@ -566,6 +576,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         }
     }
 
+    // Measures how bouncy the recent height readings are (lower number = steadier hands).
     private fun computeRmsArcMin(samples: ArrayDeque<Double>): Double {
         if (samples.size < 4) return 0.0
         val mean = samples.average()

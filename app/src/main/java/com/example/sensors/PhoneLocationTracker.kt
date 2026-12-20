@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+// Stores the phone's latest GPS spot (lat, lon, height above sea level, and accuracy).
 data class PhoneLocationState(
     val latitude: Double = 0.0,
     val longitude: Double = 0.0,
@@ -26,8 +27,8 @@ data class PhoneLocationState(
 )
 
 /**
- * Captures the phone's foreground GPS/network latitude and longitude so every logged
- * sight records the phone's exact coordinates at the moment of observation.
+ * Asks Android's GPS/location chip where you are standing while the app is open,
+ * so every star sight saves your real spot on Earth.
  */
 class PhoneLocationTracker(context: Context) {
 
@@ -41,6 +42,7 @@ class PhoneLocationTracker(context: Context) {
 
     private var active = false
 
+    // Runs every time the phone hears a fresh GPS spot and saves it cleanly.
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
             val loc = result.lastLocation ?: return
@@ -56,6 +58,7 @@ class PhoneLocationTracker(context: Context) {
         }
     }
 
+    // Checks if the user said "yes" to sharing location (either exact or rough).
     fun hasLocationPermission(): Boolean {
         val fine = ContextCompat.checkSelfPermission(
             appContext,
@@ -68,6 +71,7 @@ class PhoneLocationTracker(context: Context) {
         return fine || coarse
     }
 
+    // Starts listening for GPS updates every few seconds (only if allowed).
     @SuppressLint("MissingPermission")
     fun start() {
         val granted = hasLocationPermission()
@@ -76,6 +80,7 @@ class PhoneLocationTracker(context: Context) {
 
         active = true
         try {
+            // Grab the last remembered spot right away so the screen doesn't start blank.
             fusedClient.lastLocation.addOnSuccessListener { loc ->
                 if (loc != null) {
                     _locationState.value = PhoneLocationState(
@@ -89,6 +94,7 @@ class PhoneLocationTracker(context: Context) {
                     )
                 }
             }
+            // Then ask for fresh high-accuracy GPS spots every ~3 seconds.
             val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 3000L)
                 .setMinUpdateIntervalMillis(1500L)
                 .build()
@@ -99,13 +105,14 @@ class PhoneLocationTracker(context: Context) {
         }
     }
 
+    // Stops listening for GPS updates to save battery when the app closes or pauses.
     fun stop() {
         if (!active) return
         active = false
         try {
             fusedClient.removeLocationUpdates(locationCallback)
         } catch (_: Exception) {
-            // Safe ignore on teardown
+            // Harmless if Android already shut it down.
         }
     }
 }

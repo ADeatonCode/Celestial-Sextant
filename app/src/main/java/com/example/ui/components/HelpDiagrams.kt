@@ -38,6 +38,7 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
+// Draws a little numbered circle badge (like 1, 2, 3) on a help picture.
 private fun DrawScope.drawBadge(
     textMeasurer: TextMeasurer,
     number: String,
@@ -59,6 +60,7 @@ private fun DrawScope.drawBadge(
     )
 }
 
+// Draws a tiny text label while keeping it safely inside the picture borders.
 private fun DrawScope.drawTag(
     textMeasurer: TextMeasurer,
     text: String,
@@ -78,6 +80,7 @@ private fun DrawScope.drawTag(
     drawText(textLayoutResult = layout, topLeft = Offset(clampedX, clampedY))
 }
 
+// Draws a small triangle arrowhead pointing in the direction of angleRad.
 private fun DrawScope.drawArrowHead(
     tip: Offset,
     angleRad: Double,
@@ -102,6 +105,7 @@ private fun DrawScope.drawArrowHead(
     drawPath(path, color = color)
 }
 
+// Wraps every help diagram in a nice rounded box with a caption underneath.
 @Composable
 private fun DiagramFrame(
     caption: String,
@@ -142,7 +146,7 @@ private fun DiagramFrame(
 }
 
 /**
- * 1. Annotated Sextant Optical Viewfinder & Reticle HUD Diagram
+ * Picture 1: Shows what all the lines, numbers, and icons on the camera screen mean.
  */
 @Composable
 fun ViewfinderHudDiagram() {
@@ -273,7 +277,7 @@ fun ViewfinderHudDiagram() {
 }
 
 /**
- * 2. Sight Reduction Geometry: Hs -> Ha -> Ho (Dip, Refraction, Semi-Diameter, Parallax)
+ * Picture 2: Shows how your eye height and Earth's air bend light, changing raw Ha into true Ho.
  */
 @Composable
 fun SightCorrectionDiagram() {
@@ -379,7 +383,7 @@ fun SightCorrectionDiagram() {
 }
 
 /**
- * 3. Celestial Sphere Coordinate Diagram (GHA, SHA, LHA, Dec)
+ * Picture 3: Shows the sky like a giant globe around Earth with GHA, SHA, LHA, and Declination.
  */
 @Composable
 fun CelestialSphereDiagram() {
@@ -471,7 +475,7 @@ fun CelestialSphereDiagram() {
 }
 
 /**
- * 4. Marcq St-Hilaire Intercept Method (AP/DR, Zn, Toward vs Away, LOP)
+ * Picture 4: Shows how we step toward or away from a star from our guess spot to draw an LOP line.
  */
 @Composable
 fun InterceptLopDiagram() {
@@ -559,7 +563,7 @@ fun InterceptLopDiagram() {
 }
 
 /**
- * 5. Farley "Teacup" Running Fix Diagram (Advancing LOP along TC & Speed to Solve Fix)
+ * Picture 5: Shows how sliding an earlier star line forward along a boat's path makes an X fix.
  */
 @Composable
 fun RunningFixDiagram() {
@@ -642,6 +646,7 @@ fun RunningFixDiagram() {
     }
 }
 
+// Draws the matching numbered key list right under a help picture.
 @Composable
 private fun DiagramLegend(items: List<Pair<String, String>>) {
     Column(

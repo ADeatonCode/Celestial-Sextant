@@ -20,8 +20,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
 /**
- * Authenticated Firestore repository for the navigator's unlimited Fix Sessions
- * (/users/{uid}/fixes/{fixId}) and celestial sight logbook (/users/{uid}/sights/{sightId}).
+ * Handles talking to the cloud database (Firestore) to save, load, update, and delete
+ * your Fix Sessions and sights. Everything stays inside your own Google account folder.
  */
 class SightRepository(
     private val db: FirebaseFirestore,
@@ -33,6 +33,7 @@ class SightRepository(
         )
     )
 
+    // Double-checks that someone is signed in before we touch any cloud data.
     private fun requireUserId(): String {
         val uid = auth.currentUser?.uid
         if (uid.isNullOrBlank()) {
@@ -41,11 +42,13 @@ class SightRepository(
         return uid
     }
 
+    // Trims extra spaces and only keeps safe letters/numbers for a Fix Session ID.
     private fun sanitizeFixId(raw: String): String {
         val cleaned = raw.trim().take(128)
         return if (cleaned.matches(VALID_FIX_ID_REGEX)) cleaned else ""
     }
 
+    // Watches your list of Fix Sessions in real time so screen updates happen automatically.
     fun observeFixSessions(userId: String): Flow<List<FixSessionRecord>> = flow {
         val uid = requireUserId()
         check(uid == userId) { "Signed-in user mismatch for fix session observation." }
@@ -76,6 +79,7 @@ class SightRepository(
         )
     }
 
+    // Creates a brand-new Fix Session card in your cloud folder.
     suspend fun createFixSession(session: FixSessionRecord): Result<String> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/fixes"
         return try {
@@ -110,6 +114,7 @@ class SightRepository(
         }
     }
 
+    // Updates the name, speed, course, guess location, or notes on a Fix Session.
     suspend fun updateFixSession(
         fixId: String,
         name: String,
@@ -199,6 +204,7 @@ class SightRepository(
         )
     }
 
+    // Saves one new star, planet, Moon, or Sun sight into your cloud logbook.
     suspend fun saveSight(sight: SightRecord): Result<String> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights"
         return try {
@@ -254,6 +260,7 @@ class SightRepository(
         }
     }
 
+    // Turns the checkbox on or off for whether a sight counts toward solving your fix.
     suspend fun toggleIncludedInFix(sightId: String, includedInFix: Boolean): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {
@@ -276,6 +283,7 @@ class SightRepository(
         }
     }
 
+    // Moves a sight into a different Fix Session folder.
     suspend fun assignSightToFix(sightId: String, fixId: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {
@@ -298,6 +306,7 @@ class SightRepository(
         }
     }
 
+    // Saves your typed notes on a sight.
     suspend fun updateSightNotes(sightId: String, notes: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {
@@ -320,6 +329,7 @@ class SightRepository(
         }
     }
 
+    // Fixes a sight if you accidentally shot it under the wrong star or planet name.
     suspend fun reassignSightBody(
         sightId: String,
         bodyId: String,
@@ -359,6 +369,47 @@ class SightRepository(
         }
     }
 
+    // Saves ONLY the body name and paper-Almanac numbers you entered (leaves Ha, Ho, Az, GPS, and UTC untouched).
+    suspend fun updateSightManualAlmanac(
+        sightId: String,
+        bodyId: String,
+        bodyName: String,
+        limb: String,
+        ghaDeg: Double,
+        decDeg: Double,
+        manualAlmanac: String
+    ): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
+        return try {
+            val uid = requireUserId()
+            require(sightId.isNotBlank()) { "Sight ID must not be blank" }
+            val docRef = db.collection("users").document(uid).collection("sights").document(sightId)
+            docPath = docRef.path
+            val sanitizedLimb = when (limb.uppercase()) {
+                "LOWER", "UPPER", "CENTER" -> limb.uppercase()
+                else -> "CENTER"
+            }
+            docRef.update(
+                mapOf(
+                    "bodyId" to bodyId.trim().take(40).ifBlank { "SUN" },
+                    "bodyName" to bodyName.trim().take(60).ifBlank { "Sun" },
+                    "limb" to sanitizedLimb,
+                    "ghaDeg" to ((ghaDeg % 360.0) + 360.0) % 360.0,
+                    "decDeg" to decDeg.coerceIn(-90.0, 90.0),
+                    "manualAlmanac" to manualAlmanac.trim().take(600),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    // Erases a single sight forever from your cloud logbook.
     suspend fun deleteSight(sightId: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {

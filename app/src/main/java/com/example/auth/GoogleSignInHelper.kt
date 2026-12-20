@@ -26,6 +26,7 @@ import kotlinx.coroutines.withContext
 
 private const val AUTH_TAG = "Auth"
 
+// Walks up the Android context chain to find the actual Activity (app window) we need for sign-in popups.
 tailrec fun Context?.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
@@ -33,7 +34,7 @@ tailrec fun Context?.findActivity(): Activity? = when (this) {
 }
 
 /**
- * Silent startup auto sign-in using strictly a single GetGoogleIdOption per request.
+ * Tries to sign you in quietly when the app starts so you don't have to tap a button every time.
  */
 fun attemptAutoSignIn(
     context: Context,
@@ -42,6 +43,7 @@ fun attemptAutoSignIn(
     onUnauthenticated: () -> Unit,
     scope: CoroutineScope
 ) {
+    // If you are already logged in, jump straight into the app!
     if (Firebase.auth.currentUser != null) {
         onAuthSuccess()
         return
@@ -86,7 +88,7 @@ fun attemptAutoSignIn(
 }
 
 /**
- * Interactive Google Sign-In using strictly a single GetSignInWithGoogleOption per request.
+ * Runs when you tap the "Sign in with Google" button. It opens Google's popup and logs you into Firebase.
  */
 fun onGoogleSignInClicked(
     context: Context,
@@ -136,7 +138,7 @@ fun onGoogleSignInClicked(
 }
 
 /**
- * Clean sign-out inside NonCancellable so Credential Manager cleanup completes reliably.
+ * Logs you out safely and clears your saved Google login choice even if you leave the screen right away.
  */
 fun signOutUser(
     credentialManager: CredentialManager,

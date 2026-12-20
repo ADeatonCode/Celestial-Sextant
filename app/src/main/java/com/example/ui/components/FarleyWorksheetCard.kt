@@ -56,7 +56,8 @@ import java.util.Locale
 import java.util.TimeZone
 
 /**
- * Controls for Stationary vs. Running Fix (Farley's Speed V, True Course TC, and Assumed Position LAT_A/LON_A).
+ * Card that lets you tell the app if you are standing still or moving on a boat.
+ * If moving, you enter your speed and direction, plus your starting guess spot.
  */
 @Composable
 fun FarleyMotionControlCard(
@@ -76,7 +77,7 @@ fun FarleyMotionControlCard(
     var latText by remember { mutableStateOf(String.format(Locale.US, "%.4f", assumedLatDeg)) }
     var lonText by remember { mutableStateOf(String.format(Locale.US, "%.4f", assumedLonDeg)) }
 
-    // Keep text fields synchronized when switching Fix Sessions or syncing GPS
+    // Update the text boxes whenever you switch fix folders or tap "GPS -> AP".
     LaunchedEffect(runningFix, speedKnots, trueCourseDeg, assumedLatDeg, assumedLonDeg) {
         localRunning = runningFix
         speedText = String.format(Locale.US, "%.1f", speedKnots)
@@ -137,7 +138,7 @@ fun FarleyMotionControlCard(
                 }
             }
 
-            // Stationary vs Running Fix chips
+            // Two toggle chips: standing still vs. sailing along (Running Fix).
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -250,8 +251,8 @@ fun FarleyMotionControlCard(
 }
 
 /**
- * Collapsible worksheet displaying Rodger E. Farley's "Celestial Navigation in a Teacup" (p. 69)
- * equations: A, B, C, D, E, G, p1_n, p2_n, Doffset_n, Roffset_n, LON_I, LAT_I, and dist.
+ * Expandable card that shows the step-by-step math behind your final location fix
+ * (based on Rodger E. Farley's "Celestial Navigation in a Teacup" worksheet).
  */
 @Composable
 fun FarleyWorksheetCard(
@@ -334,7 +335,7 @@ fun FarleyWorksheetCard(
                 ) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
-                    // Summations A, B, C, D, E, G
+                    // Totals from combining all your star lines together.
                     Text(
                         text = "SUMMATIONS (CONVERGED PASS #${ws.iterations})",
                         style = MaterialTheme.typography.labelSmall,
@@ -371,7 +372,7 @@ fun FarleyWorksheetCard(
                         MonoMetric("G = AC−B²", String.format(Locale.US, "%.4f", ws.detG))
                     }
 
-                    // Position shift & < 20 nm rule
+                    // Shows how far the math moved from your starting guess to the real fix.
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -433,7 +434,7 @@ fun FarleyWorksheetCard(
                         }
                     }
 
-                    // Per-LOP breakdown table
+                    // Breaks down the math for each individual star/planet line.
                     Text(
                         text = "PER-LOP TERMS (p1 = Doffset/60, p2 = (Roffset/60)·cos(AZM−TC))",
                         style = MaterialTheme.typography.labelSmall,
@@ -502,6 +503,7 @@ fun FarleyWorksheetCard(
     }
 }
 
+// Small helper that draws one tiny label + number pair in typewriter font.
 @Composable
 private fun MonoMetric(label: String, value: String) {
     Column {
@@ -521,6 +523,7 @@ private fun MonoMetric(label: String, value: String) {
     }
 }
 
+// Popup box for making a new Fix Session folder or editing an existing one.
 @Composable
 fun FixSessionDialog(
     existingSession: FixSessionRecord?,

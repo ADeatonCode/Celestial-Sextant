@@ -7,6 +7,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
 
+// The normal dark navy, brass gold, and teal color theme.
 private val MarineBridgeColorScheme = darkColorScheme(
     primary = BrassGold,
     onPrimary = BrassOnPrimary,
@@ -35,6 +36,7 @@ private val MarineBridgeColorScheme = darkColorScheme(
     onErrorContainer = SignalCoral
 )
 
+// The all-red night-vision color theme for stargazing in the dark.
 private val NightVisionRedColorScheme = darkColorScheme(
     primary = NightRedPrimary,
     onPrimary = NightRedOnPrimary,
@@ -63,6 +65,7 @@ private val NightVisionRedColorScheme = darkColorScheme(
     onErrorContainer = NightRedText
 )
 
+// Controls how round the corners are on cards, buttons, and popups.
 val SextantShapes = Shapes(
     extraSmall = RoundedCornerShape(6.dp),
     small = RoundedCornerShape(10.dp),
@@ -71,6 +74,7 @@ val SextantShapes = Shapes(
     extraLarge = RoundedCornerShape(28.dp)
 )
 
+// Wraps the whole app so every screen automatically switches between normal colors and red night mode.
 @Composable
 fun CelestialSextantTheme(
     nightVisionRed: Boolean = false,

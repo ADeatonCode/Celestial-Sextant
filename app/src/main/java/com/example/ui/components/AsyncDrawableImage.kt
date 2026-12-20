@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+// Keeps up to 6 already-loaded pictures in memory so they don't have to reload from scratch.
 private object DrawableBitmapCache {
     private val cache = LruCache<Long, ImageBitmap>(6)
 
@@ -28,6 +29,7 @@ private object DrawableBitmapCache {
     }
 }
 
+// Shrinks a big picture down to a safe size so the app stays fast and doesn't run out of memory.
 private fun decodeSampledDrawable(
     resources: Resources,
     @DrawableRes resId: Int,
@@ -47,8 +49,7 @@ private fun decodeSampledDrawable(
 }
 
 /**
- * Decodes large pre-bundled JPEG drawables asynchronously on Dispatchers.IO with downsampling
- * and in-memory caching so high-res artwork never stalls MainActivity's SurfaceSyncGroup.
+ * Loads big pictures in the background (so the screen never freezes) and remembers them for later.
  */
 @Composable
 fun AsyncDrawableImage(

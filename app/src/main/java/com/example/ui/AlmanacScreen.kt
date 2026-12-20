@@ -52,6 +52,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
+// The "pocket star book" screen showing all 64 stars, planets, the Sun, and the Moon.
+// You can search, filter by what's up in the sky right now, and tap one to aim at it.
 @Composable
 fun AlmanacScreen(
     liveState: LiveSextantUiState,
@@ -73,13 +75,16 @@ fun AlmanacScreen(
         AlmanacEngine.computeEphemeris(AlmanacEngine.bodyById("SUN"), liveState.utcEpochMs, standard)
     }
 
+    // Pick your GPS spot if we have one; otherwise use your backup guess spot (DR).
     val refLat = if (liveState.phoneLocation.available) liveState.phoneLocation.latitude else liveState.settings.drLatDeg
     val refLon = if (liveState.phoneLocation.available) liveState.phoneLocation.longitude else liveState.settings.drLonDeg
 
+    // Remember which stars and planets are above the horizon right now.
     val aboveHorizonIds = remember(liveState.skyOverlayBodies) {
         liveState.skyOverlayBodies.filter { it.hcDeg > 0.0 }.map { it.id }.toSet()
     }
 
+    // Filter the list based on the search box and whichever filter chip is turned on.
     val filteredBodies = remember(query, categoryFilter, aboveHorizonOnly, aboveHorizonIds, standard) {
         val cleanQuery = query.trim().removePrefix("#")
         AlmanacEngine.catalog.filter { body ->
@@ -123,7 +128,7 @@ fun AlmanacScreen(
                 }
             }
 
-            // USNO vs French IMCCE Almanac Toggle
+            // Switch between US (USNO) and French (IMCCE) almanac naming styles.
             item {
                 SingleChoiceSegmentedButtonRow(
                     modifier = Modifier
@@ -149,7 +154,7 @@ fun AlmanacScreen(
                 }
             }
 
-            // Live Ephemeris Daily Page Header
+            // Today's quick summary card (UTC clock, Aries angle, Sun size, etc.).
             item {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,
@@ -202,7 +207,7 @@ fun AlmanacScreen(
                 }
             }
 
-            // Search & Filter Controls
+            // Search bar and quick filter chips.
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -247,7 +252,7 @@ fun AlmanacScreen(
                 }
             }
 
-            // Live Ephemeris Cards
+            // One card for every matching star, planet, Sun, or Moon.
             items(filteredBodies, key = { it.id }) { body ->
                 val ephem = remember(body.id, liveState.utcEpochMs / 1000L, standard) {
                     AlmanacEngine.computeEphemeris(body, liveState.utcEpochMs, standard)
@@ -383,6 +388,7 @@ fun AlmanacScreen(
     }
 }
 
+// Tiny reusable label + value pair inside each star card.
 @Composable
 private fun AlmanacStat(label: String, value: String) {
     Column {

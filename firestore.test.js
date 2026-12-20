@@ -217,11 +217,33 @@ test("Owner can update Fix Session motion/DR parameters, reassign sight fixId, a
     })
   );
 
-  // Reject mutating immutable observedAltDeg
+  // Save manual almanac worksheet values onto sight
+  await assertSucceeds(
+    sightRef.update({
+      limb: "LOWER",
+      sextantAltDeg: 42.33,
+      observedAltDeg: 42.56,
+      azimuthDeg: 185.4,
+      ghaDeg: 312.5,
+      decDeg: -23.1,
+      manualAlmanac: "v1|LOWER|2026|12|20|18|15|30|37.7749|-122.4194|0.0|0.0|42|20.0|0.0|14.0|0|0|0.0|0|0.0|308|37.5|0.00|S|23|6.0|0.00|3|52.5|0.00|0.00",
+      updatedAt: new Date(Date.now() - 350),
+    })
+  );
+
+  // Reject mutating immutable observedAtEpochMs
   await assertFails(
     sightRef.update({
-      observedAltDeg: 89.0,
+      observedAtEpochMs: Date.now() - 99999,
       updatedAt: new Date(Date.now() - 300),
+    })
+  );
+
+  // Reject oversized manualAlmanac (> 600 chars)
+  await assertFails(
+    sightRef.update({
+      manualAlmanac: "x".repeat(601),
+      updatedAt: new Date(Date.now() - 250),
     })
   );
 

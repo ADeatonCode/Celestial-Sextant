@@ -12,21 +12,21 @@ import kotlin.math.sqrt
 import kotlin.math.tan
 
 /**
- * Precision Astronomical Ephemeris & Sight Reduction Engine supporting both:
- * - USNO / HMNAO Nautical Almanac conventions
- * - French IMCCE / Bureau des Longitudes (SHOM Éphémérides Nautiques) conventions
- *
- * All calculations run deterministically on-device for offline ocean navigation.
+ * Our built-in pocket star book ("Nautical Almanac").
+ * It knows where the Sun, Moon, 4 bright planets, Polaris, and 57 navigation stars are
+ * at any date and time — all calculated right on your phone without internet!
  */
 object AlmanacEngine {
 
     private const val DEG_TO_RAD = PI / 180.0
     private const val RAD_TO_DEG = 180.0 / PI
-    private const val DELTA_T_SECONDS = 69.2 // IERS / USNO Bulletin A estimate for 2025-2027
+    private const val DELTA_T_SECONDS = 69.2 // Tiny clock wobble offset between Earth spin and atomic clocks.
 
+    // Turns hours, minutes, seconds of sky time into plain degrees (1 hour = 15 degrees).
     private fun hmsToDeg(hours: Int, minutes: Int, seconds: Double): Double =
         (hours + minutes / 60.0 + seconds / 3600.0) * 15.0
 
+    // Turns degrees, arcminutes, and arcseconds into one decimal number of degrees.
     private fun dmsToDeg(sign: Int, degrees: Int, arcMin: Int, arcSec: Double): Double =
         sign * (degrees + arcMin / 60.0 + arcSec / 3600.0)
 
@@ -110,11 +110,14 @@ object AlmanacEngine {
         CelestialBody("MARKAB", "Markab", "Markab", BodyCategory.NAVIGATIONAL_STAR, magnitude = 2.49, j2000RaDeg = hmsToDeg(23, 4, 45.7), j2000DecDeg = dmsToDeg(+1, 15, 12, 19.0), almanacNumber = 57, bayerName = "α Peg", pmRaArcSecPerYr = 0.060, pmDecArcSecPerYr = -0.043)
     )
 
+    // Looks up a star or planet by its short ID name (like "JUPITER").
     fun bodyById(id: String): CelestialBody =
         catalog.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: catalog.first()
 
+    // Converts normal phone clock time into "Julian Date", the continuous day counter astronomers use.
     fun julianDate(epochMs: Long): Double = epochMs / 86_400_000.0 + 2440587.5
 
+    // Wraps any angle cleanly into a circle from 0° up to (but not including) 360°.
     fun normalizeDegrees(deg: Double): Double {
         var r = deg % 360.0
         if (r < 0.0) r += 360.0
@@ -122,7 +125,7 @@ object AlmanacEngine {
     }
 
     /**
-     * Computes full ephemeris for [body] at UTC [epochMs] under [standard] (USNO or IMCCE).
+     * Figures out a sky object's exact Almanac numbers (GHA, Dec, size, hourly change) at a given UTC time.
      */
     fun computeEphemeris(
         body: CelestialBody,
@@ -163,9 +166,8 @@ object AlmanacEngine {
     }
 
     /**
-     * Adjusts sea-level barometric pressure (mb / hPa) to local station pressure at the observer's
-     * physical elevation above sea level [observerElevationMeters] using the ISA barometric formula.
-     * At sea level (0 m), returns [seaLevelPressureMb] unchanged.
+     * Air gets thinner higher up a mountain or hill! This lowers sea-level air pressure
+     * to match your real height above sea level so our light-bending fix stays accurate.
      */
     fun effectiveStationPressureMb(
         seaLevelPressureMb: Double,
@@ -177,9 +179,8 @@ object AlmanacEngine {
     }
 
     /**
-     * Non-standard atmospheric refraction correction factor `f`:
-     *   f = 0.28 * Pressure_local_mb / (Temperature_C + 273)
-     * where Pressure_local_mb accounts for the observer's elevation above sea level.
+     * Calculates a weather multiplier ("f") based on temperature and air pressure.
+     * Cold, heavy air bends starlight more than warm, thin air!
      */
     fun computeAtmosphericFactorF(
         pressureMb: Double,
@@ -192,8 +193,8 @@ object AlmanacEngine {
     }
 
     /**
-     * Standard atmospheric refraction Ro (at 10 °C, 1010 mb) in decimal degrees (always negative):
-     *   Ro = -0.0167 / tan(Ha + 7.31 / (Ha + 4.4))
+     * Earth's air bends light like a spoon in water, making stars look slightly HIGHER than they really are.
+     * This gives the standard negative subtraction for normal weather (10 °C, 1010 mb).
      */
     fun computeStandardRefractionRoDeg(apparentAltDeg: Double): Double {
         if (apparentAltDeg <= -1.0 || apparentAltDeg >= 89.95) return 0.0
@@ -202,8 +203,7 @@ object AlmanacEngine {
     }
 
     /**
-     * Final atmospheric refraction R in decimal degrees (always negative):
-     *   R = Ro * f
+     * Combines normal air bending (Ro) with today's weather factor (f) to get the final air-bending fix.
      */
     fun computeRefractionDeg(
         apparentAltDeg: Double,
@@ -217,8 +217,8 @@ object AlmanacEngine {
     }
 
     /**
-     * Parallax-in-altitude PA in decimal degrees, including Earth oblateness:
-     *   PA = HP * cos(Ha) * (1 - sin^2(Lat) / 298.25)
+     * Because you stand on Earth's surface (not at Earth's center), nearby objects like the Moon
+     * look slightly lower than they would from the center. This fixes that shift ("parallax").
      */
     fun computeParallaxInAltitudeDeg(
         hpDeg: Double,
@@ -233,8 +233,8 @@ object AlmanacEngine {
     }
 
     /**
-     * Augmented lunar semi-diameter SD in decimal degrees derived from hourly HP:
-     *   SD = 0.2724 * HP * (1 + sin(Ha) / 230)
+     * When the Moon climbs higher overhead, it's a tiny bit closer to you so it looks slightly wider.
+     * This computes half the Moon's apparent width in degrees.
      */
     fun computeMoonSemiDiameterDeg(
         hpDeg: Double,

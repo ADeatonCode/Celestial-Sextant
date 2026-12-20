@@ -12,8 +12,10 @@ import com.example.almanac.AlmanacStandard
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
+// Creates a tiny settings box saved right on your phone so your choices survive closing the app.
 private val Context.sextantDataStore: DataStore<Preferences> by preferencesDataStore(name = "sextant_calibration")
 
+// Holds all of your saved calibration and display choices.
 data class SextantSettings(
     val almanacStandard: AlmanacStandard = AlmanacStandard.USNO,
     val dampingTauSec: Double = 1.2,
@@ -28,10 +30,12 @@ data class SextantSettings(
     val isOpticallyCalibrated: Boolean = false
 )
 
+// Reads and saves your phone settings using Android DataStore.
 class SextantPreferencesRepository(context: Context) {
 
     private val dataStore = context.applicationContext.sextantDataStore
 
+    // Streams your latest settings to the rest of the app whenever anything changes.
     val settingsFlow: Flow<SextantSettings> = dataStore.data.map { prefs ->
         SextantSettings(
             almanacStandard = AlmanacStandard.fromCode(prefs[KEY_ALMANAC]),
@@ -48,16 +52,19 @@ class SextantPreferencesRepository(context: Context) {
         )
     }
 
+    // Remembers whether you already tapped "Accept" on the first-time safety warning.
     val disclaimerAcceptedFlow: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[KEY_DISCLAIMER_ACCEPTED] ?: false
     }
 
+    // Marks the safety warning as accepted so it won't pop up again.
     suspend fun acceptNavigationDisclaimer() {
         dataStore.edit { prefs ->
             prefs[KEY_DISCLAIMER_ACCEPTED] = true
         }
     }
 
+    // Updates one or more settings and keeps every number inside safe limits.
     suspend fun updateSettings(transform: (SextantSettings) -> SextantSettings) {
         dataStore.edit { prefs ->
             val current = SextantSettings(

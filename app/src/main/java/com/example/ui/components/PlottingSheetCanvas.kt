@@ -30,6 +30,7 @@ import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+// Finds the shortest east/west angle between two longitudes (-180° to +180°).
 private fun deltaLonDeg(lonDeg: Double, refLonDeg: Double): Double {
     var d = (lonDeg - refLonDeg) % 360.0
     if (d > 180.0) d -= 360.0
@@ -37,14 +38,14 @@ private fun deltaLonDeg(lonDeg: Double, refLonDeg: Double): Double {
     return d
 }
 
+// Picks a clean round distance (like 5, 10, 20, or 50 nautical miles) for the map ring.
 private fun pickNiceRangeRingNm(requiredNm: Double): Double {
     val steps = listOf(5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0, 75.0, 100.0, 150.0, 200.0, 300.0, 500.0, 1000.0)
     return steps.firstOrNull { it >= requiredNm } ?: requiredNm.coerceAtMost(1500.0)
 }
 
 /**
- * Draws a nautical perpendicular arrow extending from [start] along unit vector ([dirX], [dirY])
- * by [lengthPx], showing the true azimuth direction (Zn, toward the celestial body) off an LOP.
+ * Draws a tiny arrow sticking straight off an LOP line, pointing toward the star or planet.
  */
 private fun DrawScope.drawPerpendicularBodyArrow(
     start: Offset,
@@ -92,14 +93,12 @@ private fun DrawScope.drawPerpendicularBodyArrow(
 }
 
 /**
- * Marine Universal Plotting Sheet centered on the Assumed Position (AP / DR):
- * - Assumed Position (LAT_A, LON_A) pinned at the center of the compass rose
- * - Dashed intercept step from AP toward (+) or away (−) from each body to its Intercept Point
- * - Distinct color-coded Lines of Position (LOPs) with body labels breaking the line
- * - Perpendicular nautical arrows sticking off each LOP pointing along Zn (toward the body)
- * - Converged Celestial Fix triangle (LAT_I, LON_I) plotted at its offset away from AP
- * - Vessel True Course (TC) track arrow entering the Fix when Running Fix is active
- * - Phone GPS reference cross plotted relative to AP (when in sheet range)
+ * Draws a captain's mini compass map centered on your guess spot (AP / DR):
+ * - Dashed lines step toward or away from each star to its Line of Position (LOP).
+ * - Each colored LOP has tiny arrows pointing toward its star (names live in the legend below).
+ * - The triangle marks where the lines cross best (your final celestial fix!).
+ * - If you're sailing, a dashed course arrow shows the direction your boat is moving.
+ * - A plus (+) cross shows your phone's GPS spot if it fits on the map.
  */
 @Composable
 fun PlottingSheetCanvas(
@@ -127,8 +126,7 @@ fun PlottingSheetCanvas(
         fontSize = 9.sp
     )
 
-    // Reduce every active sight directly from AP (LAT_A, LON_A) so intercepts step outward
-    // from the center compass rose just like Farley's Universal Plotting Sheet.
+    // Measure every star line outward from the center guess spot (AP), just like on paper.
     val apReductions = remember(drLatDeg, drLonDeg, fix) {
         fix?.reductionsAtFix?.map { item ->
             CelestialFixSolver.reduceSight(
@@ -152,7 +150,7 @@ fun PlottingSheetCanvas(
         val cy = size.height / 2f
         val radius = minOf(size.width, size.height) * 0.40f
 
-        // Compass rose circles & cardinal graticule centered on AP
+        // Outer and halfway circles of the compass rose.
         drawCircle(
             color = gridColor,
             radius = radius,
@@ -222,7 +220,7 @@ fun PlottingSheetCanvas(
             0.0
         }
 
-        // Compute dynamic scale in nautical miles so the Fix and LOPs from AP sit clearly inside the rose
+        // Zoom the map in or out so your Fix triangle and star lines fit neatly inside.
         var requiredNm = 5.0
         if (fixDistNm > 0.0) {
             requiredNm = max(requiredNm, fixDistNm * 1.32)
@@ -272,7 +270,7 @@ fun PlottingSheetCanvas(
         )
         val pendingEndArrows = mutableListOf<LopEndArrows>()
 
-        // Draw LOPs & dashed AP-to-Intercept vectors, clipped cleanly to canvas bounds
+        // Draw all star lines (LOPs) and dashed step lines, trimmed cleanly inside the map.
         clipRect {
             if (fix != null) {
                 val lopClipRadius = radius * 0.88f
@@ -333,7 +331,7 @@ fun PlottingSheetCanvas(
                         p2 = Offset(ipPt.x + tx * halfLen, ipPt.y + ty * halfLen)
                     }
 
-                    // Clean straight Line of Position (LOP) without end arrowheads
+                    // Draw the straight colored Line of Position (no text labels on the line itself).
                     drawLine(
                         color = lineColor,
                         start = p1,
@@ -397,7 +395,7 @@ fun PlottingSheetCanvas(
             }
         }
 
-        // Draw AP (Assumed Position) circle right at the center of the compass rose (cx, cy)
+        // Draw the small circle at the very middle for your guess spot (AP / DR).
         drawCircle(
             color = drColor,
             radius = 5.5.dp.toPx(),
@@ -410,7 +408,7 @@ fun PlottingSheetCanvas(
             center = Offset(cx, cy)
         )
 
-        // Draw Converged Celestial Fix triangle offset from AP at (fixEastNm, fixNorthNm)
+        // Draw the triangle marking your final solved location (the Fix).
         if (fixEastNm != null && fixNorthNm != null) {
             val fixPt = toPoint(fixEastNm, fixNorthNm)
             val triR = 8.5.dp.toPx()
@@ -432,7 +430,7 @@ fun PlottingSheetCanvas(
             )
         }
 
-        // Draw Phone GPS position cross relative to AP if within plotting sheet bounds
+        // Draw a plus sign (+) for your phone's GPS spot if it's close enough to fit.
         if (gpsEastNm != null && gpsNorthNm != null) {
             val gPt = toPoint(gpsEastNm, gpsNorthNm)
             if (gPt.x in 4f..(size.width - 4f) && gPt.y in 4f..(size.height - 4f)) {
@@ -442,7 +440,7 @@ fun PlottingSheetCanvas(
             }
         }
 
-        // Draw perpendicular Zn (toward-body) arrows connected to BOTH ends of every LOP
+        // Draw tiny arrows at both ends of each LOP pointing toward that line's star.
         val arrowLen = 12.dp.toPx()
         for (arrows in pendingEndArrows) {
             drawPerpendicularBodyArrow(

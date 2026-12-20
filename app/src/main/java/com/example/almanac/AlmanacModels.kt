@@ -1,5 +1,6 @@
 package com.example.almanac
 
+// Picks which star book wording we show: US/UK (USNO) or French (IMCCE).
 enum class AlmanacStandard(
     val code: String,
     val shortLabel: String,
@@ -46,6 +47,7 @@ enum class AlmanacStandard(
     }
 }
 
+// Which part of a big round object (Sun or Moon) you lined up on: bottom edge, top edge, or middle.
 enum class ObservedLimb(val code: String, val usnoShort: String, val imcceShort: String) {
     LOWER("LOWER", "LL", "BI"),
     UPPER("UPPER", "UL", "BS"),
@@ -60,11 +62,13 @@ enum class ObservedLimb(val code: String, val usnoShort: String, val imcceShort:
     }
 }
 
+// Groups objects into two buckets: our solar system (Sun/Moon/planets) vs faraway stars.
 enum class BodyCategory {
     SOLAR_SYSTEM,
     NAVIGATIONAL_STAR
 }
 
+// Describes one sky object from the official list of 64 navigation objects.
 data class CelestialBody(
     val id: String,
     val englishName: String,
@@ -83,6 +87,7 @@ data class CelestialBody(
         if (standard == AlmanacStandard.IMCCE) frenchName else englishName
 }
 
+// Holds the sky object's exact position in the sky at one moment in time (no internet needed).
 data class EphemerisData(
     val body: CelestialBody,
     val epochMs: Long,
@@ -99,6 +104,7 @@ data class EphemerisData(
     val equationOfTimeMin: Double?
 )
 
+// Shows every small tweak we make to turn the phone's raw tilt into the true sky height (Ho).
 data class AltitudeCorrectionBreakdown(
     val sextantAltDeg: Double,
     val indexErrorArcMin: Double,

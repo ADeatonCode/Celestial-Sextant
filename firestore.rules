@@ -24,6 +24,11 @@ service cloud.firestore {
         (data.fixId is string && data.fixId.size() <= 128 && data.fixId.matches('^$|^[a-zA-Z0-9_\\-]+$'));
     }
 
+    function isValidOptionalManualAlmanac(data) {
+      return !('manualAlmanac' in data) ||
+        (data.manualAlmanac is string && data.manualAlmanac.size() <= 600);
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -48,6 +53,7 @@ service cloud.firestore {
     function isValidSightRecord(data, userId) {
       return data.userId is string && data.userId == userId &&
         isValidOptionalFixId(data) &&
+        isValidOptionalManualAlmanac(data) &&
         data.bodyId is string && data.bodyId.size() >= 1 && data.bodyId.size() <= 40 &&
         data.bodyName is string && data.bodyName.size() >= 1 && data.bodyName.size() <= 60 &&
         data.limb is string && data.limb in ['LOWER', 'UPPER', 'CENTER'] &&
@@ -120,7 +126,7 @@ service cloud.firestore {
           'observedAtEpochMs', 'sextantAltDeg', 'observedAltDeg', 'azimuthDeg',
           'phoneLat', 'phoneLon', 'phoneLocationAvailable',
           'ghaDeg', 'decDeg', 'dampingTauSec', 'jitterArcMin',
-          'includedInFix', 'notes', 'createdAt', 'updatedAt'
+          'includedInFix', 'notes', 'manualAlmanac', 'createdAt', 'updatedAt'
         ]) &&
         isValidSightRecord(incoming(), userId);
 
@@ -132,14 +138,15 @@ service cloud.firestore {
           'observedAtEpochMs', 'sextantAltDeg', 'observedAltDeg', 'azimuthDeg',
           'phoneLat', 'phoneLon', 'phoneLocationAvailable',
           'ghaDeg', 'decDeg', 'dampingTauSec', 'jitterArcMin',
-          'includedInFix', 'notes', 'createdAt', 'updatedAt'
+          'includedInFix', 'notes', 'manualAlmanac', 'createdAt', 'updatedAt'
         ]) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
         incoming().observedAtEpochMs == existing().observedAtEpochMs &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'includedInFix', 'notes', 'fixId', 'bodyId', 'bodyName', 'limb',
-          'observedAltDeg', 'ghaDeg', 'decDeg', 'updatedAt'
+          'sextantAltDeg', 'observedAltDeg', 'azimuthDeg', 'ghaDeg', 'decDeg',
+          'manualAlmanac', 'updatedAt'
         ]);
 
       allow delete: if isOwner(userId) && isValidId(sightId);

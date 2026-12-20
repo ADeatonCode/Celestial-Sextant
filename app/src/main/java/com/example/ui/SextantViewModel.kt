@@ -16,8 +16,12 @@ import com.example.data.SextantSettings
 import com.example.data.SightRecord
 import com.example.data.SightRepository
 import com.example.navigation.CelestialFixSolution
+import com.example.navigation.ManualAlmanacInputs
+import com.example.navigation.ManualAlmanacResult
+import com.example.navigation.ManualAlmanacWorksheet
 import com.example.navigation.CelestialFixSolver
 import com.example.sensors.BackCameraOrientationMath
+import com.example.sensors.OpticalLockState
 import com.example.sensors.PhoneLocationState
 import com.example.sensors.PhoneLocationTracker
 import com.example.sensors.SensorTelemetry
@@ -42,24 +46,28 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+// Loading / Ready / Oops states for the saved sight logbook.
 sealed interface SightsUiState {
     data object Loading : SightsUiState
     data class Success(val sights: List<SightRecord>) : SightsUiState
     data class Error(val message: String) : SightsUiState
 }
 
+// Loading / Ready / Oops states for the list of Fix Session folders.
 sealed interface FixSessionsUiState {
     data object Loading : FixSessionsUiState
     data class Success(val sessions: List<FixSessionRecord>) : FixSessionsUiState
     data class Error(val message: String) : FixSessionsUiState
 }
 
+// Remembers boat speed/course when you are looking at unassigned sights.
 data class UnassignedMotionParams(
     val runningFix: Boolean = false,
     val speedKnots: Double = 0.0,
     val trueCourseDeg: Double = 0.0
 )
 
+// Everything the Fix & Log screen needs in one tidy bundle.
 data class ActiveFixUiState(
     val sessions: List<FixSessionRecord> = emptyList(),
     val selectedFixId: String = "",
@@ -76,6 +84,7 @@ data class ActiveFixUiState(
     val fixSolution: CelestialFixSolution? = null
 )
 
+// Progress info shown while taking a multi-sample sight or aligning on a star.
 data class BurstCaptureState(
     val capturing: Boolean = false,
     val progress: Float = 0f,
@@ -83,6 +92,7 @@ data class BurstCaptureState(
     val label: String = ""
 )
 
+// One star, planet, Sun, or Moon ready to be drawn on the camera screen.
 data class SkyOverlayBody(
     val id: String,
     val displayName: String,
@@ -96,6 +106,7 @@ data class SkyOverlayBody(
     val angularDistanceDeg: Double = 180.0
 )
 
+// Live dashboard snapshot holding the clock, sensors, GPS, selected star, and math results.
 data class LiveSextantUiState(
     val utcEpochMs: Long = System.currentTimeMillis(),
     val selectedBody: CelestialBody = AlmanacEngine.catalog.first(),
@@ -136,10 +147,13 @@ data class LiveSextantUiState(
     val predictedHcDeg: Double = 0.0,
     val predictedZnDeg: Double = 0.0,
     val skyOverlayBodies: List<SkyOverlayBody> = emptyList(),
+    val opticalLock: OpticalLockState = OpticalLockState(),
     val burstCapture: BurstCaptureState = BurstCaptureState(),
     val statusBanner: String? = null
 )
 
+// The "brain" of the app: glues together the sensors, GPS, Almanac math,
+// phone settings, and cloud database so every screen stays automatically in sync.
 class SextantViewModel(
     private val sightRepository: SightRepository,
     private val preferencesRepository: SextantPreferencesRepository,
@@ -153,6 +167,7 @@ class SextantViewModel(
     private val _selectedLimb = MutableStateFlow(ObservedLimb.LOWER)
     private val _micrometerTrimDeg = MutableStateFlow(0.0)
     private val _cameraVerticalFovDeg = MutableStateFlow(54.0)
+    private val _opticalLockState = MutableStateFlow(OpticalLockState())
     private val _burstCapture = MutableStateFlow(BurstCaptureState())
     private val _statusBanner = MutableStateFlow<String?>(null)
 
@@ -160,13 +175,13 @@ class SextantViewModel(
     private val _selectedFixId = MutableStateFlow<String?>(null)
     private val _unassignedMotion = MutableStateFlow(UnassignedMotionParams())
 
-    // Cached World Magnetic Model declination (recomputed only when moving > 0.1° or > 1h)
+    // Remember the local Magnetic-to-True North gap so we don't recalculate it every split second.
     private var cachedDeclinationLat = Double.NaN
     private var cachedDeclinationLon = Double.NaN
     private var cachedDeclinationEpochMs = 0L
     private var cachedDeclinationDeg = 0.0
 
-    // Cached 1 Hz sky snapshot for all 64 Almanac bodies (avoids recomputing 64 ephemerides at 30 Hz)
+    // Save the 64-body sky map for 1 full second so the phone stays cool and fast.
     private data class SkyCacheKey(
         val utcEpochMs: Long,
         val latQuantized: Int,
@@ -193,7 +208,7 @@ class SextantViewModel(
             initialValue = SextantSettings()
         )
 
-    // Real-time Cloud Firestore Fix Sessions (unlimited named fixes)
+    // Live stream of your saved Fix Session folders from the cloud.
     val fixSessionsState: StateFlow<FixSessionsUiState> = sightRepository.observeFixSessions(currentUserId)
         .map<List<FixSessionRecord>, FixSessionsUiState> { FixSessionsUiState.Success(it) }
         .catch { error ->
@@ -211,7 +226,7 @@ class SextantViewModel(
             initialValue = FixSessionsUiState.Loading
         )
 
-    // Two-tier Flow error handling for real-time Cloud Firestore sight logbook
+    // Live stream of your saved star sights from the cloud (with friendly error handling).
     val sightsState: StateFlow<SightsUiState> = sightRepository.observeSights(currentUserId)
         .map<List<SightRecord>, SightsUiState> { SightsUiState.Success(it) }
         .catch { error ->
@@ -239,12 +254,20 @@ class SextantViewModel(
         BaseInputs(utc, body, limb, trim, prefs)
     }
 
+    private data class CameraCaptureState(
+        val fovDeg: Double,
+        val opticalLock: OpticalLockState,
+        val burst: BurstCaptureState,
+        val banner: String?
+    )
+
     private val cameraAndCapture = combine(
         _cameraVerticalFovDeg,
+        _opticalLockState,
         _burstCapture,
         _statusBanner
-    ) { fov, burst, banner ->
-        Triple(fov, burst, banner)
+    ) { fov, optLock, burst, banner ->
+        CameraCaptureState(fov, optLock, burst, banner)
     }
 
     val liveState: StateFlow<LiveSextantUiState> = combine(
@@ -252,7 +275,11 @@ class SextantViewModel(
         sensorEngine.telemetry,
         locationTracker.locationState,
         cameraAndCapture
-    ) { inputs, sensor, phoneLoc, (vFovDeg, burst, banner) ->
+    ) { inputs, sensor, phoneLoc, camState ->
+        val vFovDeg = camState.fovDeg
+        val optLock = camState.opticalLock
+        val burst = camState.burst
+        val banner = camState.banner
         val effectiveLimb = if (inputs.body.hasDiskLimb) inputs.limb else ObservedLimb.CENTER
 
         val refLat = if (phoneLoc.available) phoneLoc.latitude else inputs.prefs.drLatDeg
@@ -275,7 +302,7 @@ class SextantViewModel(
             sensorEngine.setMagneticDeclination(cachedDeclinationDeg)
         }
 
-        // Recompute all 64 Almanac bodies only at 1 Hz (or when position/standard/weather/target changes)
+        // Refresh the whole 64-body sky catalog only once a second (or if you move / change settings).
         val skyKey = SkyCacheKey(
             utcEpochMs = inputs.utc,
             latQuantized = (refLat * 10_000.0).toInt(),
@@ -374,8 +401,7 @@ class SextantViewModel(
             sensor.azimuthDeg + inputs.prefs.azimuthBiasDeg
         )
 
-        // Use damped pointing for Closest target distance so brief thumb-tap jolts
-        // never flip Closest onto a neighboring star right as the user taps.
+        // Measure "Closest" using calm damped aim so tapping the button doesn't jolt onto another star.
         val cosAlt = cos(calibratedDampedAltDeg.coerceIn(-80.0, 80.0) * (PI / 180.0)).coerceAtLeast(0.18)
         val skyOverlay = skySnapshot.visibleBodies.map { body ->
             val dAz = BackCameraOrientationMath.wrapSignedDegrees(body.znDeg - calibratedDampedAzDeg)
@@ -402,6 +428,7 @@ class SextantViewModel(
             predictedHcDeg = skySnapshot.predictedHcDeg,
             predictedZnDeg = skySnapshot.predictedZnDeg,
             skyOverlayBodies = skyOverlay,
+            opticalLock = optLock,
             burstCapture = burst,
             statusBanner = banner
         )
@@ -497,13 +524,13 @@ class SextantViewModel(
     )
 
     init {
-        // Sync DataStore damping constant into live hardware sensor engine
+        // Keep the sensor engine matched to whatever shake-smoothing value you saved.
         viewModelScope.launch {
             preferencesRepository.settingsFlow.collect { prefs ->
                 sensorEngine.setDampingTau(prefs.dampingTauSec)
             }
         }
-        // High-precision 5 Hz UTC chronometer clock
+        // Tick the UTC clock 5 times a second so time reads crisp and live.
         viewModelScope.launch {
             while (true) {
                 _utcEpochMs.value = System.currentTimeMillis()
@@ -739,10 +766,9 @@ class SextantViewModel(
     }
 
     /**
-     * One-tap Optical Sky Alignment:
-     * User centers the real celestial target (or its UL / LL limb for Sun & Moon) on the crosshair,
-     * and we average 10 sensor samples over 1.0s to solve & persist exact Altitude Index Error (IE)
-     * and Compass Azimuth Bias against the true USNO/IMCCE almanac position.
+     * One-tap camera alignment:
+     * Point at a star, planet, Moon, or filtered Sun, and we average 10 quick readings
+     * over 1 second to cancel out both lens tilt error (IE) and compass offset.
      */
     fun calibrateOnKnownTarget(
         body: CelestialBody,
@@ -879,10 +905,24 @@ class SextantViewModel(
         _statusBanner.value = null
     }
 
+    fun toggleOpticalLock() {
+        val next = !_opticalLockState.value.enabled
+        _opticalLockState.value = OpticalLockState(enabled = next)
+        _statusBanner.value = if (next) {
+            "Optical Lock ON: place a bright star or planet inside the reticle and tap Shoot. Hand sway is compensated frame-by-frame."
+        } else {
+            "Optical Lock OFF: using standard damped sensor capture."
+        }
+    }
+
+    fun onOpticalLockFrame(frame: OpticalLockState) {
+        if (!_opticalLockState.value.enabled) return
+        _opticalLockState.value = frame.copy(enabled = true)
+    }
+
     /**
-     * Locks onto whichever celestial body is closest inside the optical HUD reticle circle
-     * (accounting for actual camera FOV and zoomRatio) and immediately shoots & saves the
-     * dampened sight with that body's name and USNO/IMCCE ephemeris.
+     * Finds whichever star or planet sits closest inside the aiming ring
+     * and shoots a calm sight for it right away.
      */
     fun captureClosestInHudCircle(zoomRatio: Float, lockedBodyId: String? = null) {
         if (_burstCapture.value.capturing) return
@@ -914,10 +954,9 @@ class SextantViewModel(
     }
 
     /**
-     * Captures a 2.0-second dampened sensor burst (20 averaged samples), computes exact
-     * USNO/IMCCE ephemeris and corrected altitude (Ho), captures phone GPS lat/lon at
-     * the exact time of sight, and persists the SightRecord to Cloud Firestore under the
-     * active Fix Session.
+     * Takes a steady 20-sample sight (using Optical Lock frames if turned on,
+     * or smooth sensor readings otherwise), saves your GPS spot and Almanac math,
+     * and uploads the finished SightRecord to the cloud.
      */
     fun captureDampedSight(notes: String = "", overrideBody: CelestialBody? = null) {
         if (_burstCapture.value.capturing) return
@@ -940,28 +979,66 @@ class SextantViewModel(
             val startEpoch = System.currentTimeMillis()
 
             val bodyLabel = lockedBody.displayName(settings.value.almanacStandard)
+            val useOpticalLock = _opticalLockState.value.enabled
             _burstCapture.value = BurstCaptureState(
                 capturing = true,
                 progress = 0f,
                 sampleCount = 0,
-                label = "$bodyLabel (0/$totalSamples)…"
+                label = if (useOpticalLock) "Lock $bodyLabel (0/$totalSamples)…" else "$bodyLabel (0/$totalSamples)…"
             )
             try {
-                for (i in 1..totalSamples) {
-                    val snap = sensorEngine.telemetry.value
-                    val hs = (snap.dampenedAltitudeDeg + _micrometerTrimDeg.value).coerceIn(-5.0, 90.0)
-                    altSamples += hs
-                    val azRad = snap.azimuthDeg * (PI / 180.0)
-                    azSinSamples += sin(azRad)
-                    azCosSamples += cos(azRad)
-                    jitterSamples += snap.jitterArcMin
-                    _burstCapture.value = BurstCaptureState(
-                        capturing = true,
-                        progress = i.toFloat() / totalSamples.toFloat(),
-                        sampleCount = i,
-                        label = "$bodyLabel ($i/$totalSamples)…"
-                    )
-                    delay(100L)
+                var usedOpticalFrames = 0
+                if (useOpticalLock) {
+                    // Wait for up to ~2.8s of crisp, low-motion optically tracked camera frames
+                    // where Ha(t) = Alt_sensor(t) + optical pixel offset(t).
+                    val deadlineMs = startEpoch + 2800L
+                    var lastFrameTs = -1L
+                    while (altSamples.size < totalSamples && System.currentTimeMillis() < deadlineMs) {
+                        val lock = _opticalLockState.value
+                        if (lock.enabled && lock.isLocked && !lock.frameRejectedFastMotion && lock.timestampMs > lastFrameTs) {
+                            lastFrameTs = lock.timestampMs
+                            altSamples += lock.compensatedAltDeg.coerceIn(-5.0, 90.0)
+                            val azRad = lock.compensatedAzDeg * (PI / 180.0)
+                            azSinSamples += sin(azRad)
+                            azCosSamples += cos(azRad)
+                            jitterSamples += sensorEngine.telemetry.value.jitterArcMin
+                            usedOpticalFrames = altSamples.size
+                            _burstCapture.value = BurstCaptureState(
+                                capturing = true,
+                                progress = usedOpticalFrames.toFloat() / totalSamples.toFloat(),
+                                sampleCount = usedOpticalFrames,
+                                label = "Lock $bodyLabel ($usedOpticalFrames/$totalSamples)…"
+                            )
+                        }
+                        delay(40L)
+                    }
+                }
+
+                val fellBackToSensors = useOpticalLock && usedOpticalFrames < 5
+                if (!useOpticalLock || fellBackToSensors) {
+                    if (fellBackToSensors) {
+                        altSamples.clear()
+                        azSinSamples.clear()
+                        azCosSamples.clear()
+                        jitterSamples.clear()
+                        usedOpticalFrames = 0
+                    }
+                    for (i in 1..totalSamples) {
+                        val snap = sensorEngine.telemetry.value
+                        val hs = (snap.dampenedAltitudeDeg + _micrometerTrimDeg.value).coerceIn(-5.0, 90.0)
+                        altSamples += hs
+                        val azRad = snap.azimuthDeg * (PI / 180.0)
+                        azSinSamples += sin(azRad)
+                        azCosSamples += cos(azRad)
+                        jitterSamples += snap.jitterArcMin
+                        _burstCapture.value = BurstCaptureState(
+                            capturing = true,
+                            progress = i.toFloat() / totalSamples.toFloat(),
+                            sampleCount = i,
+                            label = "$bodyLabel ($i/$totalSamples)…"
+                        )
+                        delay(100L)
+                    }
                 }
 
                 val midEpoch = (startEpoch + System.currentTimeMillis()) / 2L
@@ -993,6 +1070,11 @@ class SextantViewModel(
                     observerLatDeg = refLat,
                     observerElevationMeters = prefs.observerElevationMeters
                 )
+                val autoNote = when {
+                    usedOpticalFrames >= 5 -> if (notes.isBlank()) "Optical Lock ($usedOpticalFrames frames)" else "$notes • Optical Lock ($usedOpticalFrames frames)"
+                    fellBackToSensors -> if (notes.isBlank()) "Sensor fallback (lock lost)" else "$notes • Sensor fallback"
+                    else -> notes
+                }
                 val record = SightRecord(
                     userId = currentUserId,
                     fixId = targetFixId,
@@ -1012,13 +1094,18 @@ class SextantViewModel(
                     dampingTauSec = prefs.dampingTauSec,
                     jitterArcMin = meanJitter,
                     includedInFix = true,
-                    notes = notes
+                    notes = autoNote
                 )
 
                 val saveResult = sightRepository.saveSight(record)
                 if (saveResult.isSuccess) {
                     val fixSuffix = if (!targetFixLabel.isNullOrBlank()) " → $targetFixLabel" else ""
-                    _statusBanner.value = "Sight logged$fixSuffix: ${record.bodyName} Ho ${AlmanacEngine.formatDegMin(record.observedAltDeg)} • Az ${String.format(Locale.US, "%05.1f°", record.azimuthDeg)}"
+                    val modeTag = when {
+                        usedOpticalFrames >= 5 -> " [Optical Lock $usedOpticalFrames]"
+                        fellBackToSensors -> " [Sensor Fallback]"
+                        else -> ""
+                    }
+                    _statusBanner.value = "Sight logged$fixSuffix$modeTag: ${record.bodyName} Ho ${AlmanacEngine.formatDegMin(record.observedAltDeg)} • Az ${String.format(Locale.US, "%05.1f°", record.azimuthDeg)}"
                 } else {
                     _statusBanner.value = "Could not save sight: ${saveResult.exceptionOrNull()?.localizedMessage ?: "Unknown error"}"
                 }
@@ -1029,9 +1116,8 @@ class SextantViewModel(
     }
 
     /**
-     * Logs a manually entered or marine-sextant sight using USNO/IMCCE ephemeris
-     * at [observedAtEpochMs] (allowing earlier running-fix sights to be logged cleanly)
-     * and assigns it to the currently active Fix Session.
+     * Saves a sight typed in by hand (like from a real brass sextant)
+     * and adds it to your active Fix Session folder.
      */
     fun logManualSight(
         body: CelestialBody,
@@ -1115,8 +1201,8 @@ class SextantViewModel(
     }
 
     /**
-     * Reassigns an already-logged sight to a different celestial body and recomputes
-     * exact GHA, Dec, Refraction, PA, SD, and Ho at the sight's original UTC timestamp.
+     * Switches a saved sight to a different star or planet and re-does its Almanac
+     * numbers and true height (Ho) at the exact moment you originally shot it.
      */
     fun reassignSightBody(
         sight: SightRecord,
@@ -1160,6 +1246,38 @@ class SextantViewModel(
                 "Reassigned sight to $displayName • Ho ${AlmanacEngine.formatDegMin(correction.observedAltDeg)}"
             } else {
                 "Could not reassign body: ${res.exceptionOrNull()?.localizedMessage}"
+            }
+        }
+    }
+
+    /**
+     * Saves hand-typed Nautical Almanac values (and optional new body name) onto a sight.
+     * The saved clock time, location, Ha, Ho, and compass heading stay locked untouched.
+     */
+    fun updateSightManualAlmanac(
+        sight: SightRecord,
+        inputs: ManualAlmanacInputs,
+        result: ManualAlmanacResult
+    ) {
+        if (sight.id.isBlank()) return
+        viewModelScope.launch {
+            val encoded = ManualAlmanacWorksheet.encode(inputs)
+            val displayName = inputs.bodyName.trim().take(60).ifBlank { sight.bodyName }
+            val res = sightRepository.updateSightManualAlmanac(
+                sightId = sight.id,
+                bodyId = inputs.bodyId,
+                bodyName = displayName,
+                limb = inputs.limb.code,
+                ghaDeg = result.ghaTotalDeg,
+                decDeg = result.decTotalDeg,
+                manualAlmanac = encoded
+            )
+            _statusBanner.value = if (res.isSuccess) {
+                "Saved Almanac data for $displayName • GHA ${
+                    AlmanacEngine.formatDegMin(result.ghaTotalDeg)
+                } • Doffset ${String.format(java.util.Locale.US, "%+.1f nm", result.dOffsetNm)}"
+            } else {
+                "Could not save Almanac form: ${res.exceptionOrNull()?.localizedMessage}"
             }
         }
     }
