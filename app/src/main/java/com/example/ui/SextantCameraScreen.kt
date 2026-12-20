@@ -13,11 +13,13 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,6 +63,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -69,20 +72,23 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -93,6 +99,7 @@ import com.example.almanac.AlmanacStandard
 import com.example.almanac.CelestialBody
 import com.example.almanac.ObservedLimb
 import com.example.sensors.BackCameraOrientationMath
+import com.example.ui.components.AsyncDrawableImage
 import com.example.ui.components.DampingWaveformCanvas
 import com.example.ui.components.SextantReticleCanvas
 import java.text.SimpleDateFormat
@@ -100,6 +107,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.abs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SextantCameraScreen(
@@ -112,7 +121,7 @@ fun SextantCameraScreen(
     onAdjustMicrometer: (Double) -> Unit,
     onToggleNightVision: () -> Unit,
     onShootSight: () -> Unit,
-    onShootClosestInHud: (Float) -> Unit,
+    onShootClosestInHud: (Float, String?) -> Unit,
     onCalibrateOnTarget: (CelestialBody, ObservedLimb) -> Unit,
     onResetOpticalCalibration: () -> Unit,
     onCameraVerticalFovChanged: (Double) -> Unit,
@@ -126,6 +135,7 @@ fun SextantCameraScreen(
         )
     }
     var zoomRatio by remember { mutableFloatStateOf(1f) }
+    var maxZoomRatio by remember { mutableFloatStateOf(8f) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var showSkyOverlay by remember { mutableStateOf(true) }
     var showAlignDialog by remember { mutableStateOf(false) }
@@ -148,18 +158,33 @@ fun SextantCameraScreen(
         onPermissionsUpdated()
     }
 
-    LaunchedEffect(zoomRatio, boundCamera) {
-        boundCamera?.cameraControl?.setZoomRatio(zoomRatio)
+    LaunchedEffect(boundCamera) {
+        val hwMax = boundCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8f
+        maxZoomRatio = hwMax.coerceIn(2f, 12f)
+        if (zoomRatio > maxZoomRatio) {
+            zoomRatio = maxZoomRatio
+        }
     }
 
-    // Measure actual back-camera lens vertical FOV from Camera2 characteristics for exact AR scale
+    LaunchedEffect(zoomRatio, boundCamera, maxZoomRatio) {
+        val cam = boundCamera ?: return@LaunchedEffect
+        val zState = cam.cameraInfo.zoomState.value
+        val hwMin = zState?.minZoomRatio ?: 1f
+        val hwMax = zState?.maxZoomRatio ?: maxZoomRatio
+        val clamped = zoomRatio.coerceIn(hwMin.coerceAtLeast(1f), hwMax.coerceAtLeast(1f))
+        cam.cameraControl.setZoomRatio(clamped)
+    }
+
+    // Measure actual back-camera lens vertical FOV off the Main Thread for exact AR scale
     LaunchedEffect(viewportWidthPx, viewportHeightPx, hasCameraPermission) {
         if (viewportWidthPx > 0 && viewportHeightPx > 0) {
-            val fovDeg = readBackCameraVerticalFovDeg(
-                context = context,
-                viewWidthPx = viewportWidthPx.toFloat(),
-                viewHeightPx = viewportHeightPx.toFloat()
-            )
+            val fovDeg = withContext(Dispatchers.IO) {
+                readBackCameraVerticalFovDeg(
+                    context = context,
+                    viewWidthPx = viewportWidthPx.toFloat(),
+                    viewHeightPx = viewportHeightPx.toFloat()
+                )
+            }
             onCameraVerticalFovChanged(fovDeg)
         }
     }
@@ -188,6 +213,15 @@ fun SextantCameraScreen(
                     viewportWidthPx = size.width
                     viewportHeightPx = size.height
                 }
+                .pointerInput(hasCameraPermission, maxZoomRatio) {
+                    if (hasCameraPermission) {
+                        detectTransformGestures { _, _, gestureZoom, _ ->
+                            if (gestureZoom != 1f) {
+                                zoomRatio = (zoomRatio * gestureZoom).coerceIn(1f, maxZoomRatio)
+                            }
+                        }
+                    }
+                }
         ) {
             if (hasCameraPermission) {
                 CameraXPreviewLayer(
@@ -209,8 +243,8 @@ fun SextantCameraScreen(
                         )
                 )
             } else {
-                Image(
-                    painter = painterResource(id = R.drawable.img_celestial_horizon_1797280806619),
+                AsyncDrawableImage(
+                    resId = R.drawable.img_celestial_horizon_1797280806619,
                     contentDescription = "Optical horizon background",
                     contentScale = ContentScale.Crop,
                     alpha = 0.45f,
@@ -219,7 +253,11 @@ fun SextantCameraScreen(
             }
 
             // Live Optical Horizon Reticle HUD + AR Celestial Star/Body Overlay
-            // Uses fast calibrated tracking angles for lag-free AR projection & real Camera2 FOV
+            // Uses fast calibrated tracking angles for lag-free AR projection & real Camera2 FOV.
+            // Once optically calibrated on a known body, hide all drawn AR body shapes and keep only labels.
+            val isOpticallyCalibrated = liveState.settings.isOpticallyCalibrated ||
+                abs(liveState.settings.indexErrorArcMin) > 0.05 ||
+                abs(liveState.settings.azimuthBiasDeg) > 0.05
             SextantReticleCanvas(
                 dampenedAltDeg = liveState.calibratedTrackingAltDeg,
                 azimuthDeg = liveState.calibratedTrackingAzimuthDeg,
@@ -228,6 +266,7 @@ fun SextantCameraScreen(
                 burstProgress = liveState.burstCapture.progress,
                 skyBodies = liveState.skyOverlayBodies,
                 showSkyOverlay = showSkyOverlay,
+                hideDrawnBodies = isOpticallyCalibrated,
                 zoomRatio = zoomRatio,
                 cameraVerticalFovDeg = liveState.cameraVerticalFovDeg,
                 modifier = Modifier.fillMaxSize()
@@ -445,8 +484,8 @@ fun SextantCameraScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             HudMetric(
-                                label = "Hs DAMPED",
-                                value = AlmanacEngine.formatDegMin(liveState.altitudeCorrection.sextantAltDeg),
+                                label = "Ha DAMPED",
+                                value = AlmanacEngine.formatDegMin(liveState.altitudeCorrection.apparentAltDeg),
                                 highlight = MaterialTheme.colorScheme.onSurface
                             )
                             HudMetric(
@@ -554,9 +593,7 @@ fun SextantCameraScreen(
             }
 
             // Subtle Optical Offset Badge at bottom-left of viewfinder when calibrated
-            val hasCalOffset = abs(liveState.settings.indexErrorArcMin) > 0.05 ||
-                abs(liveState.settings.azimuthBiasDeg) > 0.05
-            if (hasCalOffset) {
+            if (isOpticallyCalibrated) {
                 Surface(
                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.80f),
                     shape = RoundedCornerShape(10.dp),
@@ -570,7 +607,7 @@ fun SextantCameraScreen(
                     Text(
                         text = String.format(
                             Locale.US,
-                            "CAL IE %+.1f' • AZ %+.1f°",
+                            "CAL IE %+.1f' • AZ %+.1f° • LABELS",
                             liveState.settings.indexErrorArcMin,
                             liveState.settings.azimuthBiasDeg
                         ),
@@ -578,6 +615,70 @@ fun SextantCameraScreen(
                         color = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
+                }
+            }
+
+            // Floating Quick-Zoom Presets at bottom-right of viewfinder (pinch anywhere or tap preset)
+            if (hasCameraPermission) {
+                val zoomPresets = remember(maxZoomRatio) {
+                    buildList {
+                        add(1f)
+                        if (maxZoomRatio >= 2f) add(2f)
+                        if (maxZoomRatio >= 4f) add(4f)
+                        val topPreset = if (maxZoomRatio >= 8f) 8f else maxZoomRatio
+                        if (topPreset > 4.5f || (maxZoomRatio > 2.2f && maxZoomRatio < 4f)) {
+                            add(topPreset)
+                        }
+                    }.distinct()
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .border(
+                            1.dp,
+                            MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
+                            RoundedCornerShape(14.dp)
+                        )
+                        .testTag("hud_zoom_preset_bar")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        zoomPresets.forEach { preset ->
+                            val isSelected = abs(zoomRatio - preset) < 0.25f
+                            val presetLabel = if (preset == preset.toInt().toFloat()) {
+                                "${preset.toInt()}×"
+                            } else {
+                                String.format(Locale.US, "%.1f×", preset)
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                        else Color.Transparent
+                                    )
+                                    .clickable { zoomRatio = preset.coerceIn(1f, maxZoomRatio) }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .testTag("hud_zoom_${preset.toInt()}x")
+                            ) {
+                                Text(
+                                    text = presetLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -615,7 +716,8 @@ fun SextantCameraScreen(
                     liveState = liveState,
                     hasCameraPermission = hasCameraPermission,
                     zoomRatio = zoomRatio,
-                    onZoomChange = { zoomRatio = it },
+                    maxZoomRatio = maxZoomRatio,
+                    onZoomChange = { zoomRatio = it.coerceIn(1f, maxZoomRatio) },
                     onDismiss = { showAlignDialog = false },
                     onConfirmAlign = { body, limb ->
                         showAlignDialog = false
@@ -635,24 +737,55 @@ fun SextantCameraScreen(
                     verticalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
                 // Body selector strip + Closest HUD-circle auto-lock button
-                val hudRadiusDeg = (liveState.cameraVerticalFovDeg * 0.16) / zoomRatio.coerceIn(1f, 6f)
-                val closestInCircle = remember(liveState.skyOverlayBodies, zoomRatio, liveState.cameraVerticalFovDeg) {
+                // Uses damped angular distance + 0.35° hysteresis + touch-down body snapshot
+                // so a thumb-tap jolt can never shoot a neighboring star instead of the displayed Closest body.
+                val hudRadiusDeg = (liveState.cameraVerticalFovDeg * 0.14) / zoomRatio.coerceIn(1f, 12f)
+                var stickyClosestId by remember { mutableStateOf<String?>(null) }
+                val rawClosestInCircle = remember(liveState.skyOverlayBodies, zoomRatio, liveState.cameraVerticalFovDeg) {
                     liveState.skyOverlayBodies
                         .filter { it.angularDistanceDeg <= hudRadiusDeg }
                         .minByOrNull { it.angularDistanceDeg }
                 }
+                val closestInCircle = remember(rawClosestInCircle, stickyClosestId, liveState.skyOverlayBodies, hudRadiusDeg) {
+                    val currentSticky = stickyClosestId?.let { id ->
+                        liveState.skyOverlayBodies.firstOrNull { it.id == id && it.angularDistanceDeg <= hudRadiusDeg + 0.35 }
+                    }
+                    when {
+                        currentSticky != null && rawClosestInCircle != null &&
+                            rawClosestInCircle.id != currentSticky.id &&
+                            currentSticky.angularDistanceDeg - rawClosestInCircle.angularDistanceDeg < 0.35 -> currentSticky
+                        else -> rawClosestInCircle
+                    }
+                }
+                LaunchedEffect(closestInCircle?.id) {
+                    stickyClosestId = closestInCircle?.id
+                }
+
+                val latestClosestInCircle by rememberUpdatedState(closestInCircle)
+                val closestInteractionSource = remember { MutableInteractionSource() }
+                var pressedClosestBodyId by remember { mutableStateOf<String?>(null) }
+                LaunchedEffect(closestInteractionSource) {
+                    closestInteractionSource.interactions.collect { interaction ->
+                        if (interaction is PressInteraction.Press) {
+                            pressedClosestBodyId = latestClosestInCircle?.id
+                        }
+                    }
+                }
 
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     FilterChip(
                         selected = closestInCircle != null,
                         enabled = !liveState.burstCapture.capturing,
-                        onClick = { onShootClosestInHud(zoomRatio) },
+                        interactionSource = closestInteractionSource,
+                        onClick = {
+                            val lockedId = pressedClosestBodyId ?: latestClosestInCircle?.id
+                            pressedClosestBodyId = null
+                            onShootClosestInHud(zoomRatio, lockedId)
+                        },
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Outlined.GpsFixed,
@@ -667,6 +800,7 @@ fun SextantCameraScreen(
                                 } else {
                                     "Closest"
                                 },
+                                maxLines = 1,
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold
                             )
@@ -679,6 +813,13 @@ fun SextantCameraScreen(
                         modifier = Modifier.testTag("body_chip_closest")
                     )
 
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                     val quickBodies = remember(liveState.selectedBody.id, liveState.skyOverlayBodies) {
                         val visibleIds = liveState.skyOverlayBodies.filter { it.hcDeg > 0.0 }.map { it.id }.toSet()
                         val solarAndPolaris = AlmanacEngine.catalog.take(7) // Sun, Moon, 4 planets, Polaris
@@ -714,6 +855,7 @@ fun SextantCameraScreen(
                             ),
                             modifier = Modifier.testTag("body_chip_${body.id.lowercase()}")
                         )
+                    }
                     }
                 }
 
@@ -809,24 +951,23 @@ fun SextantCameraScreen(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = String.format(Locale.US, "ZOOM %.1fx (%.0f°)", zoomRatio, liveState.cameraVerticalFovDeg / zoomRatio),
+                            text = String.format(Locale.US, "ZOOM %.1f× (%.1f°)", zoomRatio, liveState.cameraVerticalFovDeg / zoomRatio),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.primary
                         )
                         Slider(
-                            value = zoomRatio,
-                            onValueChange = { zoomRatio = it },
-                            valueRange = 1f..4f,
+                            value = zoomRatio.coerceIn(1f, maxZoomRatio),
+                            onValueChange = { zoomRatio = it.coerceIn(1f, maxZoomRatio) },
+                            valueRange = 1f..maxZoomRatio,
                             colors = SliderDefaults.colors(
                                 thumbColor = MaterialTheme.colorScheme.primary,
                                 activeTrackColor = MaterialTheme.colorScheme.primary
                             ),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(24.dp)
                                 .testTag("camera_zoom_slider")
                         )
                     }
@@ -893,12 +1034,15 @@ fun SextantCameraScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
+                            val targetName = liveState.selectedBody.displayName(liveState.settings.almanacStandard)
                             Text(
                                 text = if (liveState.settings.almanacStandard == AlmanacStandard.IMCCE) {
-                                    "Viser & Log ($sightCount)"
+                                    "Viser $targetName ($sightCount)"
                                 } else {
-                                    "Shoot & Log ($sightCount)"
+                                    "Shoot $targetName ($sightCount)"
                                 },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.Bold
                             )
@@ -927,6 +1071,7 @@ private fun AlignOnTargetBottomDeck(
     liveState: LiveSextantUiState,
     hasCameraPermission: Boolean,
     zoomRatio: Float,
+    maxZoomRatio: Float,
     onZoomChange: (Float) -> Unit,
     onDismiss: () -> Unit,
     onConfirmAlign: (CelestialBody, ObservedLimb) -> Unit,
@@ -1018,12 +1163,26 @@ private fun AlignOnTargetBottomDeck(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val latestNearestBody by rememberUpdatedState(nearestBody)
+                val nearestInteractionSource = remember { MutableInteractionSource() }
+                var pressedNearestBody by remember { mutableStateOf<CelestialBody?>(null) }
+                LaunchedEffect(nearestInteractionSource) {
+                    nearestInteractionSource.interactions.collect { interaction ->
+                        if (interaction is PressInteraction.Press) {
+                            pressedNearestBody = latestNearestBody
+                        }
+                    }
+                }
                 FilterChip(
-                    selected = useNearest && nearestBody != null,
+                    selected = nearestBody != null && !useNearest && manualBody.id == nearestBody.id,
                     enabled = nearestBody != null,
+                    interactionSource = nearestInteractionSource,
                     onClick = {
-                        if (nearestBody != null) {
-                            useNearest = true
+                        val locked = pressedNearestBody ?: latestNearestBody
+                        pressedNearestBody = null
+                        if (locked != null) {
+                            manualBody = locked
+                            useNearest = false
                         }
                     },
                     leadingIcon = {
@@ -1120,7 +1279,7 @@ private fun AlignOnTargetBottomDeck(
                 }
             }
 
-            // Keep optical zoom handy during alignment so user can zoom in on Moon/Sun edge or stars
+            // Keep full-range optical zoom handy during alignment so user can zoom in on Moon/Sun edge or stars
             if (hasCameraPermission) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1128,21 +1287,20 @@ private fun AlignOnTargetBottomDeck(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = String.format(Locale.US, "ZOOM %.1fx", zoomRatio),
+                        text = String.format(Locale.US, "ZOOM %.1f×", zoomRatio),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.secondary
                     )
                     Slider(
-                        value = zoomRatio,
-                        onValueChange = onZoomChange,
-                        valueRange = 1f..4f,
+                        value = zoomRatio.coerceIn(1f, maxZoomRatio),
+                        onValueChange = { onZoomChange(it.coerceIn(1f, maxZoomRatio)) },
+                        valueRange = 1f..maxZoomRatio,
                         colors = SliderDefaults.colors(
                             thumbColor = MaterialTheme.colorScheme.secondary,
                             activeTrackColor = MaterialTheme.colorScheme.secondary
                         ),
                         modifier = Modifier
                             .weight(1f)
-                            .height(24.dp)
                             .testTag("align_zoom_slider")
                     )
                 }
@@ -1330,32 +1488,35 @@ private fun CameraXPreviewLayer(
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
+    var providerRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+
+    // Wait for initial window frame commit before initializing CameraX so SurfaceSyncGroup never stalls
+    LaunchedEffect(lifecycleOwner) {
+        withFrameNanos { }
+        try {
+            val cameraProvider = withContext(Dispatchers.IO) {
+                ProcessCameraProvider.getInstance(context).get()
+            }
+            providerRef = cameraProvider
+            val preview = Preview.Builder().build().also {
+                it.surfaceProvider = previewView.surfaceProvider
+            }
+            cameraProvider.unbindAll()
+            val camera = cameraProvider.bindToLifecycle(
+                lifecycleOwner,
+                CameraSelector.DEFAULT_BACK_CAMERA,
+                preview
+            )
+            onCameraBound(camera)
+        } catch (_: Exception) {
+            onCameraBound(null)
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-        val executor = ContextCompat.getMainExecutor(context)
-        var providerRef: ProcessCameraProvider? = null
-        val listener = Runnable {
-            try {
-                val cameraProvider = cameraProviderFuture.get()
-                providerRef = cameraProvider
-                val preview = Preview.Builder().build().also {
-                    it.surfaceProvider = previewView.surfaceProvider
-                }
-                cameraProvider.unbindAll()
-                val camera = cameraProvider.bindToLifecycle(
-                    lifecycleOwner,
-                    CameraSelector.DEFAULT_BACK_CAMERA,
-                    preview
-                )
-                onCameraBound(camera)
-            } catch (_: Exception) {
-                onCameraBound(null)
-            }
-        }
-        cameraProviderFuture.addListener(listener, executor)
         onDispose {
             providerRef?.unbindAll()
+            providerRef = null
             onCameraBound(null)
         }
     }

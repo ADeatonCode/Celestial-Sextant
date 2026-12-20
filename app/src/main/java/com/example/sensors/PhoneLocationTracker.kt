@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.asStateFlow
 data class PhoneLocationState(
     val latitude: Double = 0.0,
     val longitude: Double = 0.0,
+    val altitudeMeters: Double = 0.0,
+    val hasAltitude: Boolean = false,
     val accuracyMeters: Float = 0f,
     val available: Boolean = false,
     val hasPermission: Boolean = false
@@ -45,6 +47,8 @@ class PhoneLocationTracker(context: Context) {
             _locationState.value = PhoneLocationState(
                 latitude = loc.latitude.coerceIn(-90.0, 90.0),
                 longitude = loc.longitude.coerceIn(-180.0, 180.0),
+                altitudeMeters = if (loc.hasAltitude()) loc.altitude.coerceIn(-500.0, 12_000.0) else 0.0,
+                hasAltitude = loc.hasAltitude(),
                 accuracyMeters = loc.accuracy,
                 available = true,
                 hasPermission = true
@@ -77,6 +81,8 @@ class PhoneLocationTracker(context: Context) {
                     _locationState.value = PhoneLocationState(
                         latitude = loc.latitude.coerceIn(-90.0, 90.0),
                         longitude = loc.longitude.coerceIn(-180.0, 180.0),
+                        altitudeMeters = if (loc.hasAltitude()) loc.altitude.coerceIn(-500.0, 12_000.0) else 0.0,
+                        hasAltitude = loc.hasAltitude(),
                         accuracyMeters = loc.accuracy,
                         available = true,
                         hasPermission = true

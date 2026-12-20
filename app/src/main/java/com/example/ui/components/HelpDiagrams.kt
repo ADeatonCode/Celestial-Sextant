@@ -204,7 +204,7 @@ fun ViewfinderHudDiagram() {
             drawTag(tm, "HORIZON 0°", Offset(w * 0.12f, horizY + 4.dp.toPx()), secondary, 9.5f, true)
             drawBadge(tm, "2", Offset(w * 0.16f, horizY - 12.dp.toPx()), primary, onPrimary)
 
-            // (3) Center HUD target ring & crosshair
+            // (3) Center HUD target ring & full-width razor-thin horizontal sighting wire (no center dot)
             val ringR = 32.dp.toPx()
             drawCircle(
                 color = primary.copy(alpha = 0.85f),
@@ -212,11 +212,9 @@ fun ViewfinderHudDiagram() {
                 center = Offset(cx, cy),
                 style = Stroke(width = 1.6.dp.toPx())
             )
-            drawLine(primary, Offset(cx - 12.dp.toPx(), cy), Offset(cx - 4.dp.toPx(), cy), 2.dp.toPx())
-            drawLine(primary, Offset(cx + 4.dp.toPx(), cy), Offset(cx + 12.dp.toPx(), cy), 2.dp.toPx())
-            drawLine(primary, Offset(cx, cy - 12.dp.toPx()), Offset(cx, cy - 4.dp.toPx()), 2.dp.toPx())
-            drawLine(primary, Offset(cx, cy + 4.dp.toPx()), Offset(cx, cy + 12.dp.toPx()), 2.dp.toPx())
-            drawCircle(primary, radius = 2.5.dp.toPx(), center = Offset(cx, cy))
+            drawLine(primary.copy(alpha = 0.85f), Offset(0f, cy), Offset(w, cy), 1f)
+            drawLine(primary.copy(alpha = 0.75f), Offset(cx, cy - 20.dp.toPx()), Offset(cx, cy - 8.dp.toPx()), 1f)
+            drawLine(primary.copy(alpha = 0.75f), Offset(cx, cy + 8.dp.toPx()), Offset(cx, cy + 20.dp.toPx()), 1f)
             drawBadge(tm, "3", Offset(cx + ringR + 8.dp.toPx(), cy - ringR + 4.dp.toPx()), primary, onPrimary)
 
             // (4) AR Celestial Body Marker (diamond + star label)
@@ -266,7 +264,7 @@ fun ViewfinderHudDiagram() {
             items = listOf(
                 "1" to "Live HUD: Sextant (Hs), Corrected (Ho), True Azimuth, and jitter stability σ",
                 "2" to "Horizon Bar: Artificial gravity level (0° pitch) and roll indicator",
-                "3" to "Target Ring & Crosshair: Center body here for Shoot Sight, Closest, or Align",
+                "3" to "Target Ring & Full-Width Hairline Wire: Place pinpoint stars or Sun/Moon limb cleanly on the thin horizontal wire (no dot blocking the star)",
                 "4" to "AR Sky Overlay: Real-time projected positions of all 64 Almanac bodies",
                 "5" to "Adaptive Damping Waveform: Raw deck motion (red) smoothed into lock (teal)"
             )

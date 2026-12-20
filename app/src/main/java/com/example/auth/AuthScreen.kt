@@ -1,6 +1,5 @@
 package com.example.auth
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -47,11 +46,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import com.example.R
+import com.example.ui.components.AsyncDrawableImage
 
 @Composable
 fun AuthScreen(
@@ -115,8 +114,8 @@ fun AuthScreen(
                             shape = RoundedCornerShape(20.dp)
                         )
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_celestial_horizon_1797280806619),
+                    AsyncDrawableImage(
+                        resId = R.drawable.img_celestial_horizon_1797280806619,
                         contentDescription = "Celestial sextant horizon illustration",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()

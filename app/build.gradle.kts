@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.celestialsextant.mrxvkp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 6
-    versionName = "6.0"
+    versionCode = 14
+    versionName = "14.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

@@ -50,6 +50,7 @@ fun SextantReticleCanvas(
     burstProgress: Float,
     skyBodies: List<SkyOverlayBody>,
     showSkyOverlay: Boolean,
+    hideDrawnBodies: Boolean = false,
     zoomRatio: Float,
     cameraVerticalFovDeg: Double = 54.0,
     modifier: Modifier = Modifier
@@ -69,7 +70,7 @@ fun SextantReticleCanvas(
         val reticleRadius = minDim * 0.24f
 
         // Real hardware Camera2 vertical FOV scaled by optical zoomRatio
-        val effectiveZoom = zoomRatio.coerceIn(1f, 6f)
+        val effectiveZoom = zoomRatio.coerceIn(1f, 12f)
         val vFovDeg = cameraVerticalFovDeg.toFloat().coerceIn(20f, 110f)
         val pxPerDeg = (size.height / vFovDeg) * effectiveZoom
 
@@ -199,54 +200,54 @@ fun SextantReticleCanvas(
                         (3.5 + magNorm * 6.5).dp.toPx()
                     }
 
-                    if (body.isDisk) {
-                        // Draw true-scale approximate disk outline for Sun / Moon
-                        drawCircle(
-                            color = bodyColor.copy(alpha = 0.16f),
-                            radius = symbolRadiusPx,
-                            center = center
-                        )
-                        drawCircle(
-                            color = bodyColor,
-                            radius = symbolRadiusPx,
-                            center = center,
-                            style = Stroke(
-                                width = if (body.isSelectedTarget) 2.2.dp.toPx() else 1.5.dp.toPx(),
-                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 5f))
+                    if (!hideDrawnBodies) {
+                        if (body.isDisk) {
+                            // Draw true-scale approximate disk outline for Sun / Moon
+                            drawCircle(
+                                color = bodyColor.copy(alpha = 0.16f),
+                                radius = symbolRadiusPx,
+                                center = center
                             )
-                        )
-                        // Center dot for exact limb/center alignment
-                        drawCircle(color = bodyColor, radius = 2.dp.toPx(), center = center)
-                    } else {
-                        // Glowing halo proportional to visual magnitude
-                        drawCircle(
-                            color = bodyColor.copy(alpha = 0.22f),
-                            radius = symbolRadiusPx * 1.9f,
-                            center = center
-                        )
-                        // Crisp 4-point diffraction star spikes + bright core
-                        val spike = symbolRadiusPx * 1.45f
-                        drawLine(bodyColor, Offset(screenX - spike, screenY), Offset(screenX + spike, screenY), 1.3.dp.toPx())
-                        drawLine(bodyColor, Offset(screenX, screenY - spike), Offset(screenX, screenY + spike), 1.3.dp.toPx())
-                        drawCircle(
-                            color = bodyColor,
-                            radius = (symbolRadiusPx * 0.58f).coerceAtLeast(2.2.dp.toPx()),
-                            center = center
-                        )
+                            drawCircle(
+                                color = bodyColor,
+                                radius = symbolRadiusPx,
+                                center = center,
+                                style = Stroke(
+                                    width = if (body.isSelectedTarget) 2.2.dp.toPx() else 1.5.dp.toPx(),
+                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 5f))
+                                )
+                            )
+                            // Center dot for exact limb/center alignment before calibration
+                            drawCircle(color = bodyColor, radius = 2.dp.toPx(), center = center)
+                        } else {
+                            // Hollow star-finder ring + outer hairline ticks before calibration
+                            val ringR = (symbolRadiusPx * 1.15f).coerceIn(5.dp.toPx(), 12.dp.toPx())
+                            val outerTick = ringR + 4.dp.toPx()
+                            drawCircle(
+                                color = bodyColor.copy(alpha = 0.78f),
+                                radius = ringR,
+                                center = center,
+                                style = Stroke(width = 1.dp.toPx())
+                            )
+                            drawLine(bodyColor.copy(alpha = 0.7f), Offset(screenX - outerTick, screenY), Offset(screenX - ringR, screenY), 1f)
+                            drawLine(bodyColor.copy(alpha = 0.7f), Offset(screenX + ringR, screenY), Offset(screenX + outerTick, screenY), 1f)
+                            drawLine(bodyColor.copy(alpha = 0.7f), Offset(screenX, screenY - outerTick), Offset(screenX, screenY - ringR), 1f)
+                            drawLine(bodyColor.copy(alpha = 0.7f), Offset(screenX, screenY + ringR), Offset(screenX, screenY + outerTick), 1f)
+                        }
+
+                        // Target verification bracket when this is the selected sighting body
+                        if (body.isSelectedTarget) {
+                            val boxR = (symbolRadiusPx + 8.dp.toPx()).coerceAtLeast(16.dp.toPx())
+                            drawCircle(
+                                color = primaryColor.copy(alpha = 0.9f),
+                                radius = boxR,
+                                center = center,
+                                style = Stroke(width = 1.6.dp.toPx())
+                            )
+                        }
                     }
 
-                    // Target verification bracket when this is the selected sighting body
-                    if (body.isSelectedTarget) {
-                        val boxR = (symbolRadiusPx + 8.dp.toPx()).coerceAtLeast(16.dp.toPx())
-                        drawCircle(
-                            color = primaryColor.copy(alpha = 0.9f),
-                            radius = boxR,
-                            center = center,
-                            style = Stroke(width = 1.6.dp.toPx())
-                        )
-                    }
-
-                    // Keyed Name + Approximate Size/Magnitude Pill Label
+                    // Keyed Name + Approximate Size/Magnitude Pill Label (always positioned cleanly beside the real body)
                     val sizeCaption = if (body.isDisk) {
                         String.format(Locale.US, "Ø %.1f'", body.angularDiameterArcMin)
                     } else {
@@ -266,7 +267,12 @@ fun SextantReticleCanvas(
                     val padV = 3.dp.toPx()
                     val pillW = textResult.size.width + padH * 2
                     val pillH = textResult.size.height + padV * 2
-                    val labelX = (screenX + symbolRadiusPx + 8.dp.toPx())
+                    val labelOffsetPx = if (hideDrawnBodies) {
+                        if (body.isDisk) symbolRadiusPx + 8.dp.toPx() else 12.dp.toPx()
+                    } else {
+                        symbolRadiusPx + 8.dp.toPx()
+                    }
+                    val labelX = (screenX + labelOffsetPx)
                         .coerceIn(10f, (size.width - pillW - 10f).coerceAtLeast(10f))
                     val labelY = (screenY - pillH / 2f)
                         .coerceIn(76f, (size.height - pillH - 10f).coerceAtLeast(76f))
@@ -370,20 +376,20 @@ fun SextantReticleCanvas(
             )
         }
 
-        // Precision inner sighting crosshairs with central celestial body gap
-        val gap = 10.dp.toPx()
-        val arm = reticleRadius * 0.72f
-        val crosshairStroke = 1.5.dp.toPx()
-        drawLine(ringColor, Offset(cx - arm, cy), Offset(cx - gap, cy), crosshairStroke)
-        drawLine(ringColor, Offset(cx + gap, cy), Offset(cx + arm, cy), crosshairStroke)
-        drawLine(ringColor, Offset(cx, cy - arm), Offset(cx, cy - gap), crosshairStroke)
-        drawLine(ringColor, Offset(cx, cy + gap), Offset(cx, cy + arm), crosshairStroke)
-
-        // Center aiming dot
-        drawCircle(
-            color = ringColor,
-            radius = 2.5.dp.toPx(),
-            center = Offset(cx, cy)
+        // Near-transparent 1px full-width horizontal & full-height vertical sighting hairlines
+        // so pinpoint stars and Sun/Moon limbs remain clearly visible right through the intersection
+        val hairlineColor = ringColor.copy(alpha = 0.26f)
+        drawLine(
+            color = hairlineColor,
+            start = Offset(0f, cy),
+            end = Offset(size.width, cy),
+            strokeWidth = 1f
+        )
+        drawLine(
+            color = hairlineColor,
+            start = Offset(cx, 0f),
+            end = Offset(cx, size.height),
+            strokeWidth = 1f
         )
     }
 }

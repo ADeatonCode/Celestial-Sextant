@@ -107,5 +107,8 @@ data class AltitudeCorrectionBreakdown(
     val refractionArcMin: Double,
     val semiDiameterArcMin: Double,
     val parallaxArcMin: Double,
-    val observedAltDeg: Double
+    val observedAltDeg: Double,
+    val standardRefractionRoArcMin: Double = 0.0,
+    val atmosphericFactorF: Double = 1.0,
+    val observerElevationMeters: Double = 0.0
 )

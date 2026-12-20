@@ -6,6 +6,7 @@ import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.floor
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tan
@@ -162,9 +163,96 @@ object AlmanacEngine {
     }
 
     /**
-     * Full sight altitude correction (Hs -> Ha -> Ho) using either:
-     * - USNO Nautical Almanac (Bennett refraction & 1.76' sqrt(m) dip)
-     * - French IMCCE / SHOM Éphémérides Nautiques (Bureau des Longitudes refraction & 1.775' sqrt(m) dip)
+     * Adjusts sea-level barometric pressure (mb / hPa) to local station pressure at the observer's
+     * physical elevation above sea level [observerElevationMeters] using the ISA barometric formula.
+     * At sea level (0 m), returns [seaLevelPressureMb] unchanged.
+     */
+    fun effectiveStationPressureMb(
+        seaLevelPressureMb: Double,
+        observerElevationMeters: Double
+    ): Double {
+        val elev = observerElevationMeters.coerceIn(-500.0, 12_000.0)
+        if (elev == 0.0) return seaLevelPressureMb
+        return seaLevelPressureMb * (1.0 - 2.25577e-5 * elev).pow(5.25588)
+    }
+
+    /**
+     * Non-standard atmospheric refraction correction factor `f`:
+     *   f = 0.28 * Pressure_local_mb / (Temperature_C + 273)
+     * where Pressure_local_mb accounts for the observer's elevation above sea level.
+     */
+    fun computeAtmosphericFactorF(
+        pressureMb: Double,
+        temperatureCelsius: Double,
+        observerElevationMeters: Double = 0.0
+    ): Double {
+        val localPressureMb = effectiveStationPressureMb(pressureMb, observerElevationMeters)
+        val tempK = (temperatureCelsius + 273.0).coerceAtLeast(180.0)
+        return (0.28 * localPressureMb) / tempK
+    }
+
+    /**
+     * Standard atmospheric refraction Ro (at 10 °C, 1010 mb) in decimal degrees (always negative):
+     *   Ro = -0.0167 / tan(Ha + 7.31 / (Ha + 4.4))
+     */
+    fun computeStandardRefractionRoDeg(apparentAltDeg: Double): Double {
+        if (apparentAltDeg <= -1.0 || apparentAltDeg >= 89.95) return 0.0
+        val ha = apparentAltDeg.coerceAtLeast(0.0)
+        return -0.0167 / tan((ha + 7.31 / (ha + 4.4)) * DEG_TO_RAD)
+    }
+
+    /**
+     * Final atmospheric refraction R in decimal degrees (always negative):
+     *   R = Ro * f
+     */
+    fun computeRefractionDeg(
+        apparentAltDeg: Double,
+        temperatureCelsius: Double = 10.0,
+        pressureMb: Double = 1010.0,
+        observerElevationMeters: Double = 0.0
+    ): Double {
+        val roDeg = computeStandardRefractionRoDeg(apparentAltDeg)
+        val f = computeAtmosphericFactorF(pressureMb, temperatureCelsius, observerElevationMeters)
+        return roDeg * f
+    }
+
+    /**
+     * Parallax-in-altitude PA in decimal degrees, including Earth oblateness:
+     *   PA = HP * cos(Ha) * (1 - sin^2(Lat) / 298.25)
+     */
+    fun computeParallaxInAltitudeDeg(
+        hpDeg: Double,
+        apparentAltDeg: Double,
+        observerLatDeg: Double = 0.0
+    ): Double {
+        if (hpDeg == 0.0) return 0.0
+        val haRad = apparentAltDeg.coerceIn(0.0, 90.0) * DEG_TO_RAD
+        val sinLat = sin(observerLatDeg.coerceIn(-90.0, 90.0) * DEG_TO_RAD)
+        val oblateness = 1.0 - (sinLat * sinLat) / 298.25
+        return hpDeg * cos(haRad) * oblateness
+    }
+
+    /**
+     * Augmented lunar semi-diameter SD in decimal degrees derived from hourly HP:
+     *   SD = 0.2724 * HP * (1 + sin(Ha) / 230)
+     */
+    fun computeMoonSemiDiameterDeg(
+        hpDeg: Double,
+        apparentAltDeg: Double
+    ): Double {
+        val haRad = apparentAltDeg.coerceIn(0.0, 90.0) * DEG_TO_RAD
+        return 0.2724 * hpDeg * (1.0 + sin(haRad) / 230.0)
+    }
+
+    /**
+     * Full sight altitude correction (Hs -> Ha -> Ho) in decimal degrees:
+     *   Ha = Hs + IC + Corr_DIP
+     *   Ro = -0.0167 / tan(Ha + 7.31 / (Ha + 4.4))
+     *   f  = 0.28 * Pressure_local_mb / (Temperature_C + 273)
+     *   R  = Ro * f                                  (always negative)
+     *   PA = HP * cos(Ha) * (1 - sin^2(Lat)/298.25)  (Earth oblateness)
+     *   SD_Moon = 0.2724 * HP * (1 + sin(Ha) / 230)  (augmented from HP)
+     *   Ho = Ha + R + PA + SD * sign_limb            (LL = +1, UL = -1, CTR = 0)
      */
     fun correctAltitude(
         sextantAltDeg: Double,
@@ -174,24 +262,33 @@ object AlmanacEngine {
         indexErrorArcMin: Double,
         heightOfEyeMeters: Double,
         artificialHorizon: Boolean,
-        temperatureCelsius: Double = 15.0,
-        pressureHpa: Double = 1013.25
+        temperatureCelsius: Double = 10.0,
+        pressureHpa: Double = 1010.0,
+        observerLatDeg: Double = 0.0,
+        observerElevationMeters: Double = 0.0
     ): AltitudeCorrectionBreakdown {
-        val dip = if (artificialHorizon || heightOfEyeMeters <= 0.0) {
+        val dipArcMin = if (artificialHorizon || heightOfEyeMeters <= 0.0) {
             0.0
         } else {
             val k = if (standard == AlmanacStandard.IMCCE) -1.775 else -1.76
             k * sqrt(heightOfEyeMeters)
         }
 
-        val haDeg = sextantAltDeg + (indexErrorArcMin + dip) / 60.0
+        val haDeg = sextantAltDeg + (indexErrorArcMin + dipArcMin) / 60.0
 
-        // Standard refraction (always subtracted from Ha)
-        val refraction = computeRefractionArcMin(
-            apparentAltDeg = haDeg,
-            standard = standard,
+        val roDeg = computeStandardRefractionRoDeg(haDeg)
+        val f = computeAtmosphericFactorF(
+            pressureMb = pressureHpa,
             temperatureCelsius = temperatureCelsius,
-            pressureHpa = pressureHpa
+            observerElevationMeters = observerElevationMeters
+        )
+        val rDeg = roDeg * f // Always negative
+
+        val hpDeg = ephemeris.horizontalParallaxArcMin / 60.0
+        val paDeg = computeParallaxInAltitudeDeg(
+            hpDeg = hpDeg,
+            apparentAltDeg = haDeg,
+            observerLatDeg = observerLatDeg
         )
 
         val sdSign = if (!ephemeris.body.hasDiskLimb) {
@@ -203,46 +300,63 @@ object AlmanacEngine {
                 ObservedLimb.CENTER -> 0.0
             }
         }
-        val sdApplied = sdSign * ephemeris.semiDiameterArcMin
-        val centerHaDeg = (haDeg + sdApplied / 60.0).coerceIn(0.0, 90.0)
-        val parallaxApplied = ephemeris.horizontalParallaxArcMin * cos(centerHaDeg * DEG_TO_RAD)
 
-        val hoDeg = haDeg + (-refraction + sdApplied + parallaxApplied) / 60.0
+        // For the Moon (or whenever Almanac SD is absent), compute augmented SD from hourly HP
+        val bodySdDeg = when {
+            !ephemeris.body.hasDiskLimb -> 0.0
+            ephemeris.body.id == "MOON" || ephemeris.semiDiameterArcMin <= 0.0 ->
+                computeMoonSemiDiameterDeg(hpDeg = hpDeg, apparentAltDeg = haDeg)
+            else -> ephemeris.semiDiameterArcMin / 60.0
+        }
+        val sdAppliedDeg = sdSign * bodySdDeg
+
+        val hoDeg = haDeg + rDeg + paDeg + sdAppliedDeg
 
         return AltitudeCorrectionBreakdown(
             sextantAltDeg = sextantAltDeg,
             indexErrorArcMin = indexErrorArcMin,
-            dipArcMin = dip,
+            dipArcMin = dipArcMin,
             apparentAltDeg = haDeg,
-            refractionArcMin = -refraction,
-            semiDiameterArcMin = sdApplied,
-            parallaxArcMin = parallaxApplied,
-            observedAltDeg = hoDeg
+            refractionArcMin = rDeg * 60.0,
+            semiDiameterArcMin = sdAppliedDeg * 60.0,
+            parallaxArcMin = paDeg * 60.0,
+            observedAltDeg = hoDeg,
+            standardRefractionRoArcMin = roDeg * 60.0,
+            atmosphericFactorF = f,
+            observerElevationMeters = observerElevationMeters
         )
     }
 
     /**
      * Converts geocentric computed altitude [hcDeg] of a body's center to its apparent optical
-     * altitude in the sky (including atmospheric refraction lift and lunar/solar parallax drop)
+     * altitude in the sky (including atmospheric refraction lift and oblate parallax drop)
      * so AR sky markers align accurately with the real camera image.
      */
     fun apparentSkyAltitudeDeg(
         hcDeg: Double,
         ephemeris: EphemerisData,
         standard: AlmanacStandard,
-        temperatureCelsius: Double = 15.0,
-        pressureHpa: Double = 1013.25
+        temperatureCelsius: Double = 10.0,
+        pressureHpa: Double = 1010.0,
+        observerLatDeg: Double = 0.0,
+        observerElevationMeters: Double = 0.0
     ): Double {
         var ha = hcDeg
+        val hpDeg = ephemeris.horizontalParallaxArcMin / 60.0
         repeat(2) {
-            val refraction = computeRefractionArcMin(
+            val rDeg = computeRefractionDeg(
                 apparentAltDeg = ha,
-                standard = standard,
                 temperatureCelsius = temperatureCelsius,
-                pressureHpa = pressureHpa
+                pressureMb = pressureHpa,
+                observerElevationMeters = observerElevationMeters
             )
-            val parallax = ephemeris.horizontalParallaxArcMin * cos(ha.coerceIn(0.0, 90.0) * DEG_TO_RAD)
-            ha = (hcDeg + (refraction - parallax) / 60.0).coerceIn(-89.5, 89.5)
+            val paDeg = computeParallaxInAltitudeDeg(
+                hpDeg = hpDeg,
+                apparentAltDeg = ha,
+                observerLatDeg = observerLatDeg
+            )
+            // Ho = Ha + R + PA  =>  Ha = Hc - R - PA (since R < 0, -R lifts apparent altitude)
+            ha = (hcDeg - rDeg - paDeg).coerceIn(-89.5, 89.5)
         }
         return ha
     }
@@ -260,8 +374,10 @@ object AlmanacEngine {
         standard: AlmanacStandard,
         heightOfEyeMeters: Double,
         artificialHorizon: Boolean,
-        temperatureCelsius: Double = 15.0,
-        pressureHpa: Double = 1013.25
+        temperatureCelsius: Double = 10.0,
+        pressureHpa: Double = 1010.0,
+        observerLatDeg: Double = 0.0,
+        observerElevationMeters: Double = 0.0
     ): Double {
         val firstPass = correctAltitude(
             sextantAltDeg = measuredHsDeg,
@@ -272,10 +388,12 @@ object AlmanacEngine {
             heightOfEyeMeters = heightOfEyeMeters,
             artificialHorizon = artificialHorizon,
             temperatureCelsius = temperatureCelsius,
-            pressureHpa = pressureHpa
+            pressureHpa = pressureHpa,
+            observerLatDeg = observerLatDeg,
+            observerElevationMeters = observerElevationMeters
         )
         var ieArcMin = (trueHcDeg - firstPass.observedAltDeg) * 60.0
-        // Single refinement step so refraction & parallax are evaluated at the calibrated Ha
+        // Single refinement step so refraction, augmentation, and parallax are evaluated at calibrated Ha
         val refined = correctAltitude(
             sextantAltDeg = measuredHsDeg,
             limb = limb,
@@ -285,31 +403,12 @@ object AlmanacEngine {
             heightOfEyeMeters = heightOfEyeMeters,
             artificialHorizon = artificialHorizon,
             temperatureCelsius = temperatureCelsius,
-            pressureHpa = pressureHpa
+            pressureHpa = pressureHpa,
+            observerLatDeg = observerLatDeg,
+            observerElevationMeters = observerElevationMeters
         )
         ieArcMin += (trueHcDeg - refined.observedAltDeg) * 60.0
         return ieArcMin.coerceIn(-600.0, 600.0)
-    }
-
-    private fun computeRefractionArcMin(
-        apparentAltDeg: Double,
-        standard: AlmanacStandard,
-        temperatureCelsius: Double,
-        pressureHpa: Double
-    ): Double {
-        if (apparentAltDeg <= -1.0 || apparentAltDeg >= 89.95) return 0.0
-        val h = apparentAltDeg.coerceAtLeast(0.0)
-        val tempPressFactor = (pressureHpa / 1010.0) * (283.0 / (273.0 + temperatureCelsius))
-
-        val r0 = if (standard == AlmanacStandard.IMCCE && h >= 15.0) {
-            // Bureau des Longitudes / Connaissance des Temps cotangent expansion
-            val cotH = 1.0 / tan(h * DEG_TO_RAD)
-            0.97127 * cotH - 0.00137 * cotH * cotH * cotH
-        } else {
-            // USNO Nautical Almanac / Bennett (1982) formula (accurate to 0.07' down to horizon)
-            1.0 / tan((h + 7.31 / (h + 4.4)) * DEG_TO_RAD)
-        }
-        return (r0 * tempPressFactor).coerceAtLeast(0.0)
     }
 
     private data class InstantCoords(
@@ -323,18 +422,45 @@ object AlmanacEngine {
         val eotMin: Double?
     )
 
+    private fun deltaTSeconds(jd: Double): Double {
+        val y = 2000.0 + (jd - 2451545.0) / 365.25
+        return when {
+            y < 2005.0 -> {
+                val u = y - 2000.0
+                (63.86 + 0.3345 * u - 0.060374 * u * u + 0.0017275 * u * u * u).coerceIn(20.0, 75.0)
+            }
+            y <= 2020.0 -> {
+                64.69 + (y - 2005.0) * (69.18 - 64.69) / 15.0
+            }
+            else -> {
+                69.18 + (y - 2020.0) * 0.04
+            }
+        }
+    }
+
     private fun computeInstantCoords(body: CelestialBody, epochMs: Long): InstantCoords {
         val jd = julianDate(epochMs)
-        val jde = jd + DELTA_T_SECONDS / 86_400.0
+        val jde = jd + deltaTSeconds(jd) / 86_400.0
         val d = jd - 2451545.0
         val t = (jde - 2451545.0) / 36525.0
 
-        // Mean obliquity & nutation (IAU 1980 / USNO low-precision)
+        // Mean obliquity & nutation (IAU 1980 / Meeus Ch. 22)
         val omega = normalizeDegrees(125.04452 - 1934.136261 * t)
         val lSunMean = normalizeDegrees(280.46646 + 36000.76983 * t + 0.0003032 * t * t)
-        val dPsiDeg = -0.00478 * sin(omega * DEG_TO_RAD) - 0.00036 * sin(2.0 * lSunMean * DEG_TO_RAD)
-        val dEpsDeg = 0.00256 * cos(omega * DEG_TO_RAD) + 0.00016 * cos(2.0 * lSunMean * DEG_TO_RAD)
-        val eps0 = 23.4392911 - 0.013004167 * t - 1.638889e-7 * t * t
+        val lMoonMean = normalizeDegrees(218.3165 + 481267.8813 * t)
+        val dPsiDeg = (
+            -17.20 * sin(omega * DEG_TO_RAD) -
+                1.32 * sin(2.0 * lSunMean * DEG_TO_RAD) -
+                0.23 * sin(2.0 * lMoonMean * DEG_TO_RAD) +
+                0.21 * sin(2.0 * omega * DEG_TO_RAD)
+            ) / 3600.0
+        val dEpsDeg = (
+            9.20 * cos(omega * DEG_TO_RAD) +
+                0.57 * cos(2.0 * lSunMean * DEG_TO_RAD) +
+                0.10 * cos(2.0 * lMoonMean * DEG_TO_RAD) -
+                0.09 * cos(2.0 * omega * DEG_TO_RAD)
+            ) / 3600.0
+        val eps0 = 23.4392911 - 0.013004167 * t - 1.638889e-7 * t * t + 5.036111e-7 * t * t * t
         val eps = eps0 + dEpsDeg
 
         // Greenwich Apparent Sidereal Time = GHA Aries (AHγ)
@@ -344,17 +470,17 @@ object AlmanacEngine {
         val gast = normalizeDegrees(gmst + dPsiDeg * cos(eps * DEG_TO_RAD))
 
         return when (body.id) {
-            "SUN" -> computeSun(jd, t, omega, eps, gast)
-            "MOON" -> computeMoon(jd, t, eps, gast)
-            "VENUS", "MARS", "JUPITER", "SATURN" -> computePlanet(body.id, jd, t, eps, gast)
-            else -> computeStar(body, jd, t, gast)
+            "SUN" -> computeSun(jd, t, dPsiDeg, eps, gast)
+            "MOON" -> computeMoon(jd, t, dPsiDeg, eps, gast)
+            "VENUS", "MARS", "JUPITER", "SATURN" -> computePlanet(body.id, jd, t, dPsiDeg, dEpsDeg, eps0, eps, gast)
+            else -> computeStar(body, jd, t, dPsiDeg, dEpsDeg, eps, gast)
         }
     }
 
     private fun computeSun(
         jd: Double,
         t: Double,
-        omega: Double,
+        dPsiDeg: Double,
         eps: Double,
         gast: Double
     ): InstantCoords {
@@ -367,10 +493,23 @@ object AlmanacEngine {
             (0.019993 - 0.000101 * t) * sin(2.0 * mRad) +
             0.000289 * sin(3.0 * mRad)
 
-        val trueLong = l0 + c
+        // Meeus planetary & lunar perturbations on Earth's heliocentric longitude
+        val aPert = (153.23 + 22518.7541 * t) * DEG_TO_RAD
+        val bPert = (216.57 + 45037.5082 * t) * DEG_TO_RAD
+        val cPert = (312.69 + 32964.3577 * t) * DEG_TO_RAD
+        val dPert = (350.74 + 445267.1142 * t - 0.00144 * t * t) * DEG_TO_RAD
+        val ePert = (231.19 + 20.20 * t) * DEG_TO_RAD
+        val dLongPert = 0.00134 * cos(aPert) +
+            0.00154 * cos(bPert) +
+            0.00200 * cos(cPert) +
+            0.00179 * sin(dPert) +
+            0.00178 * sin(ePert)
+
+        val trueLong = l0 + c + dLongPert
         val trueAnom = m + c
         val rAu = (1.000001018 * (1.0 - e * e)) / (1.0 + e * cos(trueAnom * DEG_TO_RAD))
-        val appLong = trueLong - 0.00569 - 0.00478 * sin(omega * DEG_TO_RAD)
+        val aberrationDeg = -20.4898 / (3600.0 * rAu)
+        val appLong = trueLong + aberrationDeg + dPsiDeg
 
         val lambdaRad = appLong * DEG_TO_RAD
         val epsRad = eps * DEG_TO_RAD
@@ -383,7 +522,7 @@ object AlmanacEngine {
         val hpArcMin = 0.1466 / rAu
 
         // Equation of Time in minutes (Apparent Solar Time - Mean Solar Time)
-        val eotDeg = normalizeSignedDelta(l0 - 0.0057183 - raDeg)
+        val eotDeg = normalizeSignedDelta(l0 - 0.0057183 - raDeg + dPsiDeg * cos(epsRad))
         val eotMin = eotDeg * 4.0
 
         return InstantCoords(
@@ -401,63 +540,136 @@ object AlmanacEngine {
     private fun computeMoon(
         jd: Double,
         t: Double,
+        dPsiDeg: Double,
         eps: Double,
         gast: Double
     ): InstantCoords {
-        // Meeus / Bureau des Longitudes ELP-2000 periodic lunar model
-        val lp = normalizeDegrees(218.3164477 + 481267.88123421 * t - 0.0015786 * t * t)
-        val d = normalizeDegrees(297.8501921 + 445267.1114034 * t - 0.0018819 * t * t)
-        val m = normalizeDegrees(357.5291092 + 35999.0502909 * t - 0.0001536 * t * t)
-        val mp = normalizeDegrees(134.9633964 + 477198.8675055 * t + 0.0087414 * t * t)
-        val f = normalizeDegrees(93.2720950 + 483202.0175233 * t - 0.0036539 * t * t)
+        // Meeus Chapter 47 / Bureau des Longitudes ELP-2000/82 periodic lunar model
+        val t2 = t * t
+        val t3 = t2 * t
+        val t4 = t3 * t
+        val lp = normalizeDegrees(218.3164477 + 481267.88123421 * t - 0.0015786 * t2 + t3 / 538841.0 - t4 / 65194000.0)
+        val d = normalizeDegrees(297.8501921 + 445267.1114034 * t - 0.0018819 * t2 + t3 / 545868.0 - t4 / 113065000.0)
+        val m = normalizeDegrees(357.5291092 + 35999.0502909 * t - 0.0001536 * t2 + t3 / 24490000.0)
+        val mp = normalizeDegrees(134.9633964 + 477198.8675055 * t + 0.0087414 * t2 + t3 / 69699.0 - t4 / 14712000.0)
+        val f = normalizeDegrees(93.2720950 + 483202.0175233 * t - 0.0036539 * t2 - t3 / 3526000.0 + t4 / 863310000.0)
 
+        val lpR = lp * DEG_TO_RAD
         val dR = d * DEG_TO_RAD
         val mR = m * DEG_TO_RAD
         val mpR = mp * DEG_TO_RAD
         val fR = f * DEG_TO_RAD
 
-        val eCorr = 1.0 - 0.002516 * t - 0.0000074 * t * t
+        val a1 = normalizeDegrees(119.75 + 131.849 * t) * DEG_TO_RAD
+        val a2 = normalizeDegrees(53.09 + 479264.290 * t) * DEG_TO_RAD
+        val a3 = normalizeDegrees(313.45 + 481266.484 * t) * DEG_TO_RAD
 
-        val sumL = 6.288774 * sin(mpR) +
-            1.274027 * sin(2 * dR - mpR) +
-            0.658314 * sin(2 * dR) +
-            0.213618 * sin(2 * mpR) -
-            0.185116 * eCorr * sin(mR) -
-            0.114332 * sin(2 * fR) +
-            0.058793 * sin(2 * dR - 2 * mpR) +
-            0.057066 * eCorr * sin(2 * dR - mR - mpR) +
-            0.053322 * sin(2 * dR + mpR) +
-            0.045758 * eCorr * sin(2 * dR - mR) -
-            0.040923 * eCorr * sin(mR - mpR) -
-            0.034720 * sin(dR) -
-            0.030383 * eCorr * sin(mR + mpR) +
-            0.015327 * sin(2 * dR - 2 * fR) -
-            0.012528 * sin(mpR + 2 * fR) +
-            0.010980 * sin(mpR - 2 * fR)
+        val e = 1.0 - 0.002516 * t - 0.0000074 * t2
+        val e2 = e * e
 
-        val sumB = 5.128122 * sin(fR) +
-            0.280602 * sin(mpR + fR) +
-            0.277693 * sin(mpR - fR) +
-            0.173237 * sin(2 * dR - fR) +
-            0.055413 * sin(2 * dR - mpR + fR) +
-            0.046271 * sin(2 * dR - mpR - fR) +
-            0.032573 * sin(2 * dR + fR) +
-            0.017198 * sin(2 * mpR + fR) +
-            0.009266 * sin(2 * dR + mpR - fR) +
-            0.008822 * sin(2 * mpR - fR)
+        // Leading 40 longitude terms (10^-6 deg) from Meeus Table 47.A + additive terms
+        val sumL = (
+            6288774.0 * sin(mpR) +
+                1274027.0 * sin(2 * dR - mpR) +
+                658314.0 * sin(2 * dR) +
+                213618.0 * sin(2 * mpR) -
+                185116.0 * e * sin(mR) -
+                114332.0 * sin(2 * fR) +
+                58793.0 * sin(2 * dR - 2 * mpR) +
+                57066.0 * e * sin(2 * dR - mR - mpR) +
+                53322.0 * sin(2 * dR + mpR) +
+                45758.0 * e * sin(2 * dR - mR) -
+                40923.0 * e * sin(mR - mpR) -
+                34720.0 * sin(dR) -
+                30383.0 * e * sin(mR + mpR) +
+                15327.0 * sin(2 * dR - 2 * fR) -
+                12528.0 * sin(mpR + 2 * fR) +
+                10980.0 * sin(mpR - 2 * fR) +
+                10675.0 * sin(4 * dR - mpR) +
+                10034.0 * sin(3 * mpR) +
+                8548.0 * sin(4 * dR - 2 * mpR) -
+                7888.0 * e * sin(2 * dR + mR - mpR) -
+                6766.0 * e * sin(2 * dR + mR) -
+                5163.0 * sin(dR - mpR) +
+                4987.0 * e * sin(dR + mR) +
+                4036.0 * e * sin(2 * dR - mR + mpR) +
+                3994.0 * sin(2 * dR + 2 * mpR) +
+                3861.0 * sin(4 * dR) +
+                3665.0 * sin(2 * dR - 3 * mpR) -
+                2689.0 * e * sin(mR - 2 * mpR) -
+                2602.0 * sin(2 * dR - mpR + 2 * fR) +
+                2390.0 * e * sin(2 * dR - mR - 2 * mpR) -
+                2348.0 * sin(dR + mpR) +
+                2236.0 * e2 * sin(2 * dR - 2 * mR) -
+                2120.0 * e * sin(mR + 2 * mpR) -
+                2069.0 * e2 * sin(2 * mR) +
+                2048.0 * e2 * sin(2 * dR - 2 * mR - mpR) -
+                1773.0 * sin(2 * dR + mpR - 2 * fR) -
+                1595.0 * sin(2 * dR + 2 * fR) +
+                1215.0 * e * sin(4 * dR - mR - mpR) -
+                1110.0 * sin(2 * mpR + 2 * fR) -
+                892.0 * sin(3 * dR - mpR) +
+                3958.0 * sin(a1) +
+                1962.0 * sin(lpR - fR) +
+                318.0 * sin(a2)
+            ) / 1_000_000.0
+
+        // Leading 25 latitude terms (10^-6 deg) from Meeus Table 47.B + additive terms
+        val sumB = (
+            5128122.0 * sin(fR) +
+                280602.0 * sin(mpR + fR) +
+                277693.0 * sin(mpR - fR) +
+                173237.0 * sin(2 * dR - fR) +
+                55413.0 * sin(2 * dR - mpR + fR) +
+                46271.0 * sin(2 * dR - mpR - fR) +
+                32573.0 * sin(2 * dR + fR) +
+                17198.0 * sin(2 * mpR + fR) +
+                9266.0 * sin(2 * dR + mpR - fR) +
+                8822.0 * sin(2 * mpR - fR) +
+                8216.0 * e * sin(2 * dR - mR - fR) +
+                4324.0 * sin(2 * dR - 2 * mpR - fR) +
+                4200.0 * sin(2 * dR + mpR + fR) -
+                3359.0 * e * sin(2 * dR + mR - fR) +
+                2463.0 * e * sin(2 * dR - mR - mpR + fR) +
+                2211.0 * e * sin(2 * dR - mR + fR) +
+                2065.0 * e * sin(2 * dR - mR - mpR - fR) -
+                1870.0 * e * sin(mR - mpR - fR) +
+                1828.0 * sin(4 * dR - mpR - fR) -
+                1794.0 * e * sin(mR + fR) -
+                1749.0 * sin(3 * fR) -
+                1565.0 * e * sin(mR - mpR + fR) -
+                1491.0 * sin(dR + fR) -
+                1475.0 * e * sin(mR + mpR + fR) -
+                1410.0 * e * sin(mR + mpR - fR) -
+                2235.0 * sin(lpR) +
+                382.0 * sin(a3) +
+                175.0 * sin(a1 - fR) +
+                175.0 * sin(a1 + fR) +
+                127.0 * sin(lpR - mpR) -
+                115.0 * sin(lpR + mpR)
+            ) / 1_000_000.0
 
         val sumR = -20905.355 * cos(mpR) -
             3699.111 * cos(2 * dR - mpR) -
             2955.968 * cos(2 * dR) -
             569.925 * cos(2 * mpR) +
-            48.888 * eCorr * cos(mR) -
+            48.888 * e * cos(mR) -
             3.149 * cos(2 * fR) +
             246.158 * cos(2 * dR - 2 * mpR) -
-            152.138 * eCorr * cos(2 * dR - mR - mpR) -
+            152.138 * e * cos(2 * dR - mR - mpR) -
             170.733 * cos(2 * dR + mpR) -
-            204.586 * eCorr * cos(2 * dR - mR)
+            204.586 * e * cos(2 * dR - mR) -
+            129.620 * e * cos(mR - mpR) +
+            108.743 * cos(dR) +
+            104.755 * e * cos(mR + mpR) +
+            10.321 * cos(2 * dR - 2 * fR) +
+            79.661 * cos(mpR - 2 * fR) -
+            34.782 * cos(4 * dR - mpR) -
+            23.210 * cos(3 * mpR) -
+            21.636 * cos(4 * dR - 2 * mpR)
 
-        val lambdaRad = normalizeDegrees(lp + sumL) * DEG_TO_RAD
+        // Include nutation in longitude (dPsiDeg) to match apparent GAST
+        val lambdaRad = normalizeDegrees(lp + sumL + dPsiDeg) * DEG_TO_RAD
         val betaRad = sumB * DEG_TO_RAD
         val epsRad = eps * DEG_TO_RAD
 
@@ -473,7 +685,7 @@ object AlmanacEngine {
 
         val distKm = 385000.56 + sumR
         val hpArcMin = asin((6378.14 / distKm).coerceIn(0.0, 0.99)) * RAD_TO_DEG * 60.0
-        val sdArcMin = 0.27249 * hpArcMin
+        val sdArcMin = 0.2724 * hpArcMin
         val ghaDeg = normalizeDegrees(gast - raDeg)
 
         return InstantCoords(
@@ -494,17 +706,22 @@ object AlmanacEngine {
         val i: Double, val iDot: Double,
         val l: Double, val lDot: Double,
         val wBar: Double, val wBarDot: Double,
-        val node: Double, val nodeDot: Double
+        val node: Double, val nodeDot: Double,
+        val b: Double = 0.0, val c: Double = 0.0, val s: Double = 0.0, val f: Double = 0.0
     )
 
     private fun computePlanet(
         id: String,
         jd: Double,
         t: Double,
+        dPsiDeg: Double,
+        dEpsDeg: Double,
+        eps0: Double,
         eps: Double,
         gast: Double
     ): InstantCoords {
-        // JPL / Standish J2000.0 Keplerian Elements (valid 1800-2050)
+        // JPL / Standish J2000.0 Keplerian Elements (Table 1, valid 1800-2050)
+        // with great-inequality terms (b, c, s, f) for Jupiter & Saturn
         val earth = OrbitalElements(
             1.00000261, 0.00000562,
             0.01671123, -0.00004392,
@@ -536,7 +753,8 @@ object AlmanacEngine {
                 1.30439695, -0.00183714,
                 34.39644051, 3034.74612775,
                 14.72847983, 0.21252668,
-                100.47390909, 0.20469106
+                100.47390909, 0.20469106,
+                b = -0.00012452, c = 0.06064060, s = -0.35635438, f = 38.35125000
             )
             else -> OrbitalElements( // SATURN
                 9.53667594, -0.00125060,
@@ -544,33 +762,53 @@ object AlmanacEngine {
                 2.48599187, 0.00193609,
                 49.95424423, 1222.49362201,
                 92.59887831, -0.41897216,
-                113.66242448, -0.28867794
+                113.66242448, -0.28867794,
+                b = 0.00025899, c = -0.13434469, s = 0.87320147, f = 38.35125000
             )
         }
 
         val (xe, ye, ze) = heliocentricEclipticXYZ(earth, t)
-        val (xp, yp, zp) = heliocentricEclipticXYZ(target, t)
+        val (xp0, yp0, zp0) = heliocentricEclipticXYZ(target, t)
+        val dist0 = sqrt((xp0 - xe) * (xp0 - xe) + (yp0 - ye) * (yp0 - ye) + (zp0 - ze) * (zp0 - ze))
+
+        // Re-evaluate planet at light-time-corrected epoch (tau = 0.0057755183 days/AU).
+        // Subtracting xe(t) from xp(t - tau) naturally accounts for planetary aberration.
+        val tLight = t - (dist0 * 0.0057755183) / 36525.0
+        val (xp, yp, zp) = heliocentricEclipticXYZ(target, tLight)
 
         val dx = xp - xe
         val dy = yp - ye
         val dz = zp - ze
         val distAu = sqrt(dx * dx + dy * dy + dz * dz)
 
-        val epsRad = eps * DEG_TO_RAD
-        val xEq = dx
-        val yEq = dy * cos(epsRad) - dz * sin(epsRad)
-        val zEq = dy * sin(epsRad) + dz * cos(epsRad)
+        // Geocentric J2000.0 ecliptic -> J2000.0 equatorial (using J2000 obliquity 23.4392911°)
+        val eps2000Rad = 23.4392911 * DEG_TO_RAD
+        val xEq0 = dx
+        val yEq0 = dy * cos(eps2000Rad) - dz * sin(eps2000Rad)
+        val zEq0 = dy * sin(eps2000Rad) + dz * cos(eps2000Rad)
 
-        val raDeg = normalizeDegrees(atan2(yEq, xEq) * RAD_TO_DEG)
-        val decDeg = asin((zEq / distAu).coerceIn(-1.0, 1.0)) * RAD_TO_DEG
-        val ghaDeg = normalizeDegrees(gast - raDeg)
+        val raJ2000Deg = normalizeDegrees(atan2(yEq0, xEq0) * RAD_TO_DEG)
+        val decJ2000Deg = asin((zEq0 / distAu).coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+
+        // Rigorous IAU precession from J2000.0 to epoch of date + nutation + annual aberration (Meeus Ch. 33)
+        val (raPrecessed, decPrecessed) = precessJ2000ToDate(raJ2000Deg, decJ2000Deg, t)
+        val (raApp, decApp) = applyNutationAndAberration(
+            raDeg = raPrecessed,
+            decDeg = decPrecessed,
+            t = t,
+            dPsiDeg = dPsiDeg,
+            dEpsDeg = dEpsDeg,
+            epsDeg = eps
+        )
+
+        val ghaDeg = normalizeDegrees(gast - raApp)
         val hpArcMin = 0.1466 / distAu
 
         return InstantCoords(
             jd = jd,
             ghaAriesDeg = gast,
             ghaDeg = ghaDeg,
-            decDeg = decDeg,
+            decDeg = decApp,
             shaDeg = null,
             sdArcMin = 0.0,
             hpArcMin = hpArcMin,
@@ -584,9 +822,13 @@ object AlmanacEngine {
         val inc = (el.i + el.iDot * t) * DEG_TO_RAD
         val l = el.l + el.lDot * t
         val wBar = el.wBar + el.wBarDot * t
-        val node = (el.node + el.nodeDot * t) * DEG_TO_RAD
-        val omega = (wBar - (el.node + el.nodeDot * t)) * DEG_TO_RAD
-        val mDeg = normalizeDegrees(l - wBar)
+        val nodeDeg = el.node + el.nodeDot * t
+        val node = nodeDeg * DEG_TO_RAD
+        val omega = (wBar - nodeDeg) * DEG_TO_RAD
+        val extraM = el.b * t * t +
+            el.c * cos((el.f * t) * DEG_TO_RAD) +
+            el.s * sin((el.f * t) * DEG_TO_RAD)
+        val mDeg = normalizeDegrees(l - wBar + extraM)
         val mRad = mDeg * DEG_TO_RAD
 
         // Solve Kepler's equation E - e*sin(E) = M via Newton-Raphson
@@ -612,26 +854,15 @@ object AlmanacEngine {
         return Triple(x, y, z)
     }
 
-    private fun computeStar(
-        body: CelestialBody,
-        jd: Double,
-        t: Double,
-        gast: Double
-    ): InstantCoords {
-        // Apply annual proper motion from J2000.0 to epoch T (important for Rigil Kentaurus, Arcturus, Sirius, Procyon)
-        val yearsFromJ2000 = t * 100.0
-        val cosDec0 = cos(body.j2000DecDeg * DEG_TO_RAD).coerceAtLeast(0.01)
-        val raWithPmDeg = body.j2000RaDeg + (body.pmRaArcSecPerYr * yearsFromJ2000) / (3600.0 * cosDec0)
-        val decWithPmDeg = (body.j2000DecDeg + (body.pmDecArcSecPerYr * yearsFromJ2000) / 3600.0)
-            .coerceIn(-89.99, 89.99)
+    private fun precessJ2000ToDate(raJ2000Deg: Double, decJ2000Deg: Double, t: Double): Pair<Double, Double> {
+        val ra0 = raJ2000Deg * DEG_TO_RAD
+        val dec0 = decJ2000Deg * DEG_TO_RAD
+        val t2 = t * t
+        val t3 = t2 * t
 
-        // Rigorous IAU precession from J2000.0 to epoch T (important especially for Polaris!)
-        val ra0 = raWithPmDeg * DEG_TO_RAD
-        val dec0 = decWithPmDeg * DEG_TO_RAD
-
-        val zeta = ((2306.2181 * t + 0.30188 * t * t + 0.017998 * t * t * t) / 3600.0) * DEG_TO_RAD
-        val z = ((2306.2181 * t + 1.09468 * t * t + 0.018203 * t * t * t) / 3600.0) * DEG_TO_RAD
-        val theta = ((2004.3109 * t - 0.42665 * t * t - 0.041833 * t * t * t) / 3600.0) * DEG_TO_RAD
+        val zeta = ((2306.2181 * t + 0.30188 * t2 + 0.017998 * t3) / 3600.0) * DEG_TO_RAD
+        val z = ((2306.2181 * t + 1.09468 * t2 + 0.018203 * t3) / 3600.0) * DEG_TO_RAD
+        val theta = ((2004.3109 * t - 0.42665 * t2 - 0.041833 * t3) / 3600.0) * DEG_TO_RAD
 
         val a = cos(dec0) * sin(ra0 + zeta)
         val b = cos(theta) * cos(dec0) * cos(ra0 + zeta) - sin(theta) * sin(dec0)
@@ -639,6 +870,69 @@ object AlmanacEngine {
 
         val raDeg = normalizeDegrees((atan2(a, b) + z) * RAD_TO_DEG)
         val decDeg = asin(c.coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+        return raDeg to decDeg
+    }
+
+    private fun applyNutationAndAberration(
+        raDeg: Double,
+        decDeg: Double,
+        t: Double,
+        dPsiDeg: Double,
+        dEpsDeg: Double,
+        epsDeg: Double
+    ): Pair<Double, Double> {
+        val raRad = raDeg * DEG_TO_RAD
+        val decRad = decDeg * DEG_TO_RAD
+        val epsRad = epsDeg * DEG_TO_RAD
+        val cosDec = cos(decRad).let { if (abs(it) < 1e-4) 1e-4 else it }
+
+        // Nutation in RA and Dec (Meeus Ch. 23)
+        val dRaNut = (cos(epsRad) + sin(epsRad) * sin(raRad) * tan(decRad)) * dPsiDeg -
+            (cos(raRad) * tan(decRad)) * dEpsDeg
+        val dDecNut = (sin(epsRad) * cos(raRad)) * dPsiDeg + sin(raRad) * dEpsDeg
+
+        // Annual aberration (kappa = 20.49552")
+        val lSun = normalizeDegrees(280.46646 + 36000.76983 * t)
+        val mSun = normalizeDegrees(357.52911 + 35999.05029 * t) * DEG_TO_RAD
+        val sunTrueLongRad = (lSun + 1.914602 * sin(mSun) + 0.019993 * sin(2.0 * mSun)) * DEG_TO_RAD
+        val kappaDeg = 20.49552 / 3600.0
+        val dRaAber = -kappaDeg * (cos(raRad) * cos(sunTrueLongRad) * cos(epsRad) + sin(raRad) * sin(sunTrueLongRad)) / cosDec
+        val dDecAber = -kappaDeg * (
+            cos(sunTrueLongRad) * cos(epsRad) * (tan(epsRad) * cos(decRad) - sin(raRad) * sin(decRad)) +
+                cos(raRad) * sin(decRad) * sin(sunTrueLongRad)
+            )
+
+        val appRa = normalizeDegrees(raDeg + dRaNut + dRaAber)
+        val appDec = (decDeg + dDecNut + dDecAber).coerceIn(-89.999, 89.999)
+        return appRa to appDec
+    }
+
+    private fun computeStar(
+        body: CelestialBody,
+        jd: Double,
+        t: Double,
+        dPsiDeg: Double,
+        dEpsDeg: Double,
+        eps: Double,
+        gast: Double
+    ): InstantCoords {
+        // Apply annual proper motion from J2000.0 to epoch T
+        val yearsFromJ2000 = t * 100.0
+        val cosDec0 = cos(body.j2000DecDeg * DEG_TO_RAD).coerceAtLeast(0.01)
+        val raWithPmDeg = body.j2000RaDeg + (body.pmRaArcSecPerYr * yearsFromJ2000) / (3600.0 * cosDec0)
+        val decWithPmDeg = (body.j2000DecDeg + (body.pmDecArcSecPerYr * yearsFromJ2000) / 3600.0)
+            .coerceIn(-89.99, 89.99)
+
+        // Rigorous IAU precession from J2000.0 to epoch T + nutation + annual aberration
+        val (raPrecessed, decPrecessed) = precessJ2000ToDate(raWithPmDeg, decWithPmDeg, t)
+        val (raDeg, decDeg) = applyNutationAndAberration(
+            raDeg = raPrecessed,
+            decDeg = decPrecessed,
+            t = t,
+            dPsiDeg = dPsiDeg,
+            dEpsDeg = dEpsDeg,
+            epsDeg = eps
+        )
 
         val shaDeg = normalizeDegrees(360.0 - raDeg)
         val ghaDeg = normalizeDegrees(gast + shaDeg)

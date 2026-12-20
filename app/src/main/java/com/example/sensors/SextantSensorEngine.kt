@@ -5,6 +5,9 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.asin
@@ -282,6 +285,11 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
     private val dampedWave = ArrayDeque<Float>(60)
     private var lastEmitNs: Long = 0L
 
+    // Dedicated background thread so 200Hz hardware sensor callbacks never stall the Main Looper
+    private var sensorThread: HandlerThread? = null
+    private var sensorHandler: Handler? = null
+    private var isStarted: Boolean = false
+
     fun setDampingTau(tauSec: Double) {
         dampingTauSec = tauSec.coerceIn(0.15, 3.5)
         _telemetry.value = _telemetry.value.copy(dampingTauSec = dampingTauSec)
@@ -291,27 +299,54 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         magneticDeclinationDeg = declinationDeg.coerceIn(-45.0, 45.0)
     }
 
+    @Synchronized
     fun start() {
-        lastGyroTimestampNs = 0L
-        lastUpdateTimestampNs = 0L
-        lastRotationVectorNs = 0L
-        hasRotationSample = false
-        rotationVector?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        if (isStarted) return
+        isStarted = true
+        val thread = HandlerThread("SextantSensors", Process.THREAD_PRIORITY_MORE_FAVORABLE).apply {
+            start()
         }
-        accelerometer?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-        }
-        gyroscope?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-        }
-        magnetometer?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        val handler = Handler(thread.looper)
+        sensorThread = thread
+        sensorHandler = handler
+
+        handler.post {
+            lastGyroTimestampNs = 0L
+            lastUpdateTimestampNs = 0L
+            lastRotationVectorNs = 0L
+            hasRotationSample = false
+            rotationVector?.let {
+                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+            }
+            accelerometer?.let {
+                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+            }
+            gyroscope?.let {
+                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+            }
+            magnetometer?.let {
+                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+            }
         }
     }
 
+    @Synchronized
     fun stop() {
-        sensorManager.unregisterListener(this)
+        if (!isStarted) return
+        isStarted = false
+        val handler = sensorHandler
+        val thread = sensorThread
+        sensorHandler = null
+        sensorThread = null
+        if (handler != null && thread != null) {
+            handler.post {
+                sensorManager.unregisterListener(this)
+                thread.quitSafely()
+            }
+        } else {
+            sensorManager.unregisterListener(this)
+            thread?.quitSafely()
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {

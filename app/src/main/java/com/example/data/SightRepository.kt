@@ -320,6 +320,45 @@ class SightRepository(
         }
     }
 
+    suspend fun reassignSightBody(
+        sightId: String,
+        bodyId: String,
+        bodyName: String,
+        limb: String,
+        observedAltDeg: Double,
+        ghaDeg: Double,
+        decDeg: Double
+    ): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
+        return try {
+            val uid = requireUserId()
+            require(sightId.isNotBlank()) { "Sight ID must not be blank" }
+            val docRef = db.collection("users").document(uid).collection("sights").document(sightId)
+            docPath = docRef.path
+            val sanitizedLimb = when (limb.uppercase()) {
+                "LOWER", "UPPER", "CENTER" -> limb.uppercase()
+                else -> "CENTER"
+            }
+            docRef.update(
+                mapOf(
+                    "bodyId" to bodyId.trim().take(40).ifBlank { "SUN" },
+                    "bodyName" to bodyName.trim().take(60).ifBlank { "Sun" },
+                    "limb" to sanitizedLimb,
+                    "observedAltDeg" to observedAltDeg.coerceIn(-10.0, 95.0),
+                    "ghaDeg" to ((ghaDeg % 360.0) + 360.0) % 360.0,
+                    "decDeg" to decDeg.coerceIn(-90.0, 90.0),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun deleteSight(sightId: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {

@@ -46,6 +46,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.R
 import com.example.almanac.AlmanacEngine
 import com.example.almanac.AlmanacStandard
@@ -252,39 +253,57 @@ fun CalibrateScreen(
                 }
             }
 
-            // 4. Optical Corrections (Height of Eye, Artificial Horizon, Refraction)
+            // 4. Optical Corrections (Atmospheric Refraction, Elevation, Pressure, Temp)
             item {
-                CalibrationCard(title = "Sight Reduction Corrections (Hs → Ho)") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Artificial / Bubble Horizon", style = MaterialTheme.typography.bodyMedium)
+                CalibrationCard(title = "Sight Reduction Corrections (Ha → Ho)") {
+                    Text(
+                        text = "Built-in gravity artificial horizon (Dip = 0'). Calibrated altitude is Ha directly.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SliderRow(
+                        label = "Observer Elevation (ASL)",
+                        valueText = String.format(
+                            Locale.US,
+                            "%.0f m (%.0f ft)",
+                            settings.observerElevationMeters,
+                            settings.observerElevationMeters * 3.28084
+                        ),
+                        value = settings.observerElevationMeters.toFloat().coerceIn(0f, 4000f),
+                        range = 0f..4000f,
+                        onChange = { v -> onUpdateCalibration { it.copy(observerElevationMeters = v.toDouble()) } },
+                        testTag = "calibration_elevation_slider"
+                    )
+                    Text(
+                        text = "Your physical elevation above sea level (not star altitude) — lowers local air pressure for atmospheric factor f.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (liveState.phoneLocation.hasAltitude) {
+                        val gpsElev = liveState.phoneLocation.altitudeMeters.coerceIn(0.0, 9000.0)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = {
+                                onUpdateCalibration { it.copy(observerElevationMeters = gpsElev) }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("calibration_sync_gps_elevation_button")
+                        ) {
+                            Icon(Icons.Outlined.MyLocation, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                "Uses phone gravity vector (Dip = 0'). Turn off if sighting sea horizon.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                String.format(
+                                    Locale.US,
+                                    "Use GPS Elevation (%.0f m / %.0f ft)",
+                                    gpsElev,
+                                    gpsElev * 3.28084
+                                )
                             )
                         }
-                        Switch(
-                            checked = settings.artificialHorizon,
-                            onCheckedChange = { enabled ->
-                                onUpdateCalibration { it.copy(artificialHorizon = enabled) }
-                            }
-                        )
                     }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    if (!settings.artificialHorizon) {
-                        SliderRow(
-                            label = "Height of Eye",
-                            valueText = String.format(Locale.US, "%.1f m", settings.heightOfEyeMeters),
-                            value = settings.heightOfEyeMeters.toFloat(),
-                            range = 0f..30f,
-                            onChange = { v -> onUpdateCalibration { it.copy(heightOfEyeMeters = v.toDouble()) } }
-                        )
-                    }
+                    Spacer(modifier = Modifier.height(6.dp))
                     SliderRow(
                         label = "Air Temp (Refraction)",
                         valueText = String.format(Locale.US, "%.0f °C", settings.temperatureCelsius),
@@ -293,12 +312,50 @@ fun CalibrateScreen(
                         onChange = { v -> onUpdateCalibration { it.copy(temperatureCelsius = v.toDouble()) } }
                     )
                     SliderRow(
-                        label = "Barometric Pressure",
-                        valueText = String.format(Locale.US, "%.0f hPa", settings.pressureHpa),
+                        label = "Sea-Level Pressure",
+                        valueText = String.format(Locale.US, "%.0f mb", settings.pressureHpa),
                         value = settings.pressureHpa.toFloat(),
                         range = 950f..1050f,
                         onChange = { v -> onUpdateCalibration { it.copy(pressureHpa = v.toDouble()) } }
                     )
+                    val localPressureMb = AlmanacEngine.effectiveStationPressureMb(
+                        seaLevelPressureMb = settings.pressureHpa,
+                        observerElevationMeters = settings.observerElevationMeters
+                    )
+                    val corr = liveState.altitudeCorrection
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "Local P = %.1f mb  •  f = %.4f",
+                                    localPressureMb,
+                                    corr.atmosphericFactorF
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "Ro = %+.2f'  •  R = Ro × f = %+.2f'  •  PA = %+.2f'",
+                                    corr.standardRefractionRoArcMin,
+                                    corr.refractionArcMin,
+                                    corr.parallaxArcMin
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                 }
             }
 
@@ -387,7 +444,7 @@ fun CalibrateScreen(
             item {
                 CalibrationCard(title = "Field Manual & Help") {
                     Text(
-                        text = "Learn every viewfinder symbol, sight reduction correction (Hs → Ho), Almanac coordinate, and Farley Running Fix diagram.",
+                        text = "Learn every viewfinder symbol, sight reduction correction (Ha → Ho), Almanac coordinate, and Farley Running Fix diagram.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -405,7 +462,17 @@ fun CalibrateScreen(
                 }
             }
 
-            item { Spacer(modifier = Modifier.height(16.dp)) }
+            item {
+                Text(
+                    text = "Celestial Sextant v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp, bottom = 16.dp)
+                        .testTag("app_version_label")
+                )
+            }
         }
     }
 }
@@ -444,7 +511,8 @@ private fun SliderRow(
     valueText: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
-    onChange: (Float) -> Unit
+    onChange: (Float) -> Unit,
+    testTag: String? = null
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -457,7 +525,8 @@ private fun SliderRow(
         Slider(
             value = value.coerceIn(range.start, range.endInclusive),
             onValueChange = onChange,
-            valueRange = range
+            valueRange = range,
+            modifier = if (testTag != null) Modifier.testTag(testTag) else Modifier
         )
     }
 }

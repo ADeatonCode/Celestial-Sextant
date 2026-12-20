@@ -138,7 +138,8 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().observedAtEpochMs == existing().observedAtEpochMs &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'includedInFix', 'notes', 'fixId', 'updatedAt'
+          'includedInFix', 'notes', 'fixId', 'bodyId', 'bodyName', 'limb',
+          'observedAltDeg', 'ghaDeg', 'decDeg', 'updatedAt'
         ]);
 
       allow delete: if isOwner(userId) && isValidId(sightId);

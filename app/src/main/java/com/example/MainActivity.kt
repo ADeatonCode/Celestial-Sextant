@@ -65,6 +65,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
@@ -351,7 +352,8 @@ private fun AuthenticatedSextantShell(
                                             text = tab.label,
                                             style = MaterialTheme.typography.labelSmall,
                                             maxLines = 1,
-                                            softWrap = false
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     },
                                     modifier = Modifier.testTag("nav_${tab.route}")
@@ -369,7 +371,9 @@ private fun AuthenticatedSextantShell(
                     if (useNavRail) {
                         NavigationRail(
                             containerColor = MaterialTheme.colorScheme.surface,
-                            modifier = Modifier.fillMaxHeight()
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .verticalScroll(rememberScrollState())
                         ) {
                             SextantTab.entries.forEach { tab ->
                                 val selected = tab == activeTab
@@ -382,7 +386,7 @@ private fun AuthenticatedSextantShell(
                                             contentDescription = tab.label
                                         )
                                     },
-                                    label = { Text(tab.label) },
+                                    label = { Text(tab.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                     modifier = Modifier.testTag("nav_rail_${tab.route}")
                                 )
                             }
@@ -430,6 +434,7 @@ private fun AuthenticatedSextantShell(
                                 onToggleSightInFix = viewModel::toggleSightInFix,
                                 onAssignSightToFix = viewModel::assignSightToFix,
                                 onUpdateSightNotes = viewModel::updateSightNotes,
+                                onReassignSightBody = viewModel::reassignSightBody,
                                 onDeleteSight = viewModel::deleteSight,
                                 onLogManualSight = viewModel::logManualSight
                             )

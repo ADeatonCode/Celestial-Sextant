@@ -1,6 +1,5 @@
 package com.example.ui
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -49,11 +48,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.ui.components.AsyncDrawableImage
 import com.example.ui.components.CelestialSphereDiagram
 import com.example.ui.components.InterceptLopDiagram
 import com.example.ui.components.RunningFixDiagram
@@ -64,7 +63,7 @@ private enum class HelpChapter(val label: String, val tag: String) {
     ALL("All Topics", "all"),
     QUICK_START("Quick Start", "quick_start"),
     VIEWFINDER("Viewfinder HUD", "viewfinder"),
-    CORRECTIONS("Hs → Ho Math", "corrections"),
+    CORRECTIONS("Ha → Ho Math", "corrections"),
     ALMANAC("Almanac", "almanac"),
     FIX("Fix & Running Fix", "fix"),
     CALIBRATION("Calibration & Glossary", "calibration")
@@ -105,8 +104,8 @@ fun HelpScreen() {
                             RoundedCornerShape(20.dp)
                         )
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_help_guide_hero_1797405409862),
+                    AsyncDrawableImage(
+                        resId = R.drawable.img_help_guide_hero_1797405409862,
                         contentDescription = stringResource(R.string.help_hero_cd),
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -214,12 +213,12 @@ fun HelpScreen() {
                             body = "Celestial navigation relies on exact Greenwich time (4 seconds of time = 1 nautical mile at the equator). Tap the top-left pill to switch between USNO (English / UTC) and IMCCE France (French / UT) conventions."
                         )
                         GuideBullet(
-                            label = "AR Sky Overlay & Zoom (1× to 4×)",
-                            body = "Toggle AR to project live sky markers for all 64 Almanac bodies onto the camera feed using your camera's measured optical Field of View (FOV). Use Zoom to inspect the Sun/Moon limb or faint stars more closely."
+                            label = "AR Sky Overlay & Pinch / Quick Zoom (1× to Max)",
+                            body = "Toggle AR to project hollow star-finder rings for all 64 Almanac bodies onto the camera feed without blocking real pinpoint stars. Pinch anywhere on the viewfinder, tap the floating 1× / 2× / 4× / 8× presets, or drag the zoom slider to magnify faint stars and Sun/Moon limbs up to your camera's hardware zoom limit."
                         )
                         GuideBullet(
                             label = "Align (One-Tap Optical Calibration)",
-                            body = "Centers a known body (or taps Nearest in the HUD) to automatically solve both Altitude Index Error (IE) and Compass Azimuth Bias so the AR overlay matches the real sky."
+                            body = "Centers a known body (or taps Nearest in the HUD) to automatically solve both Altitude Index Error (IE) and Compass Azimuth Bias. Once calibrated, all drawn AR body symbols automatically turn off and leave only clean name labels beside the real stars, planets, Moon, and Sun (resetting calibration restores the drawn markers)."
                         )
                         GuideBullet(
                             label = "Shoot Sight vs. Closest",
@@ -242,30 +241,35 @@ fun HelpScreen() {
                 item(key = "corrections") {
                     HelpSectionCard(
                         icon = Icons.Outlined.Straighten,
-                        title = "2. Sight Reduction: Converting Hs to Ho",
-                        subtitle = "How raw sextant altitude is corrected for instrument error, horizon dip, atmosphere, and body size."
+                        title = "2. Sight Reduction: Converting Ha to Ho",
+                        subtitle = "How calibrated apparent altitude (with built-in gravity artificial horizon) is corrected for atmosphere, parallax, and body size."
                     ) {
                         SightCorrectionDiagram()
                         Spacer(modifier = Modifier.height(6.dp))
                         FormulaStrip(
-                            title = "Correction Pipeline",
-                            formula = "Ha = Hs + IE − Dip    •    Ho = Ha − R ± SD + HP"
+                            title = "Sight Reduction Equations (Decimal Degrees)",
+                            formula = "Ha = Hs_calibrated   (Built-in Artificial Horizon: Dip = 0')\n" +
+                                "Ro = −0.0167 / tan(Ha + 7.31 / (Ha + 4.4))\n" +
+                                "f = 0.28 × P_local / (T_°C + 273)   •   R = Ro × f\n" +
+                                "PA = HP × cos(Ha) × (1 − sin²(Lat) / 298.25)\n" +
+                                "SD_Moon = 0.2724 × HP × (1 + sin(Ha) / 230)\n" +
+                                "Ho = Ha + R + PA + SD × sign_limb"
                         )
                         GuideBullet(
-                            label = "Index Error (IE)",
-                            body = "Small mechanical or camera-mount pitch offset in arcminutes. Set automatically via Align or adjusted manually in Calibrate."
+                            label = "Built-in Artificial Horizon (Dip = 0') & Calibration",
+                            body = "Because a smartphone camera measures elevation directly from Earth's gravity vector rather than a split-mirror sea horizon, it operates inherently as an artificial/bubble horizon (Dip = 0'). Once optically aligned on a known body, instrument error is zeroed so your reading is apparent altitude Ha directly."
                         )
                         GuideBullet(
-                            label = "Dip of the Sea Horizon",
-                            body = "Because Earth curves away below your deck, the visible sea horizon lies slightly below true horizontal by 1.76' × √(height in meters). When Artificial / Bubble Horizon is ON, the phone measures from its internal gravity vector so Dip = 0.0'."
+                            label = "Atmospheric Refraction (Ro, f, and R) & Observer Elevation",
+                            body = "Standard refraction Ro (at 10 °C, 1010 mb) is always negative: Ro = −0.0167 / tan(Ha + 7.31 / (Ha + 4.4)). Non-standard conditions scale Ro by f = 0.28 × P_local / (T_°C + 273), where P_local adjusts sea-level pressure for your physical Observer Elevation above sea level (ASL). Final refraction R = Ro × f is always negative."
                         )
                         GuideBullet(
-                            label = "Atmospheric Refraction (R)",
-                            body = "Earth's atmosphere bends light downward, making bodies appear higher than they truly are—especially near the horizon. The engine applies Bennett's formula scaled for your Temperature (°C) and Barometric Pressure (hPa)."
+                            label = "Parallax-in-Altitude (PA) with Earth Oblateness",
+                            body = "Corrects for observing from Earth's surface rather than its center using PA = HP × cos(Ha) × (1 − sin²(Lat) / 298.25). Significant for the Moon (HP ~54'–61'), small for Venus and the Sun (HP ≈ 0.0024°), and zero for stars."
                         )
                         GuideBullet(
-                            label = "Semi-Diameter (SD) & Horizontal Parallax (HP)",
-                            body = "For the Sun and Moon (~15'–16' radius), Lower Limb (LL) adds +SD and Upper Limb (UL) subtracts −SD to reach body center. Parallax corrects for observing from Earth's surface instead of Earth's center (up to ~61' for the Moon)."
+                            label = "Semi-Diameter (SD) & Limb Sign",
+                            body = "For the Moon, SD is derived directly from hourly HP with altitude augmentation: SD = 0.2724 × HP × (1 + sin(Ha) / 230). Lower Limb (LL) uses sign_limb = +1, Upper Limb (UL) uses sign_limb = −1, and Center (CTR) uses 0, giving Ho = Ha + R + PA + SD × sign_limb."
                         )
                     }
                 }
@@ -351,8 +355,8 @@ fun HelpScreen() {
                             body = "Expand the Farley Worksheet card to inspect every intermediate value (A, B, C, D, E, G, LON_I, LAT_I, and dist). If your initial Assumed Position is more than 20 nm from the fix, the solver automatically re-iterates from the improved fix until dist < 20 nm."
                         )
                         GuideBullet(
-                            label = "Manual Marine Sextant Logging (+ Log)",
-                            body = "Using a traditional brass or plastic sextant? Tap + Log in Fix & Log to enter your measured Hs directly—the app reduces it using the exact same Almanac and Farley solver."
+                            label = "Manual Sight Logging (+ Log)",
+                            body = "Want to enter a pre-reduced apparent altitude Ha manually? Tap + Log in Fix & Log to enter Ha directly—the app reduces it using the exact same Almanac and Farley solver with Dip = 0'."
                         )
                     }
                 }
@@ -371,8 +375,8 @@ fun HelpScreen() {
                             body = "Phone compasses are sensitive to steel rails, boat engines, speakers, and magnetic phone cases. Hold the phone away from metal and trace a slow figure-8 whenever Compass reads Low or Unreliable."
                         )
                         GuideBullet(
-                            label = "Artificial vs. Sea Horizon",
-                            body = "Keep Artificial / Bubble Horizon ON when sighting with the camera reticle (the phone measures altitude relative to Earth's gravity, so Dip = 0'). Turn it OFF and enter Height of Eye only when logging manual sea-horizon sights from a real sextant."
+                            label = "Built-in Artificial Horizon",
+                            body = "The phone automatically uses Earth's gravity vector as an artificial horizon (Dip = 0'). Enter your physical Observer Elevation (ASL), temperature, and sea-level pressure in Calibrate so atmospheric refraction R = Ro × f stays accurate ashore or at altitude."
                         )
                         GuideBullet(
                             label = "Choosing Damping τ",
@@ -439,9 +443,8 @@ fun HelpScreen() {
                         subtitle = "Every abbreviation and symbol used across Celestial Sextant."
                     ) {
                         val glossary = listOf(
-                            "Hs" to "Sextant Altitude — raw angle measured before corrections.",
-                            "Ha" to "Apparent Altitude — Hs corrected for Index Error (IE) and Dip.",
-                            "Ho" to "Observed Altitude — fully corrected true altitude (Refraction, SD, HP).",
+                            "Ha" to "Apparent Altitude — calibrated camera altitude above the gravity artificial horizon (Dip = 0').",
+                            "Ho" to "Observed Altitude — fully corrected true altitude (Refraction, PA, and SD).",
                             "Hc" to "Computed Altitude — predicted altitude from your Assumed Position.",
                             "Zn" to "True Azimuth — compass bearing (000°–359.9° True) toward the body.",
                             "a (T / A)" to "Intercept — Ho − Hc in nautical miles (Toward or Away along Zn).",
@@ -449,7 +452,7 @@ fun HelpScreen() {
                             "DR / AP" to "Dead Reckoning / Assumed Position — starting Lat/Lon for reduction.",
                             "GHA / SHA" to "Greenwich / Sidereal Hour Angle — westward celestial longitude.",
                             "LHA / Dec" to "Local Hour Angle & Declination — body coordinates for your position.",
-                            "IE / Dip" to "Index Error (instrument pitch offset) & Sea Horizon Dip angle.",
+                            "IE" to "Index Error — pitch offset removed automatically when aligning on a known body.",
                             "LL / UL" to "Lower Limb / Upper Limb — bottom or top edge of Sun or Moon disk.",
                             "SD / HP" to "Semi-Diameter (body angular radius) & Horizontal Parallax.",
                             "TC / Roffset" to "True Course (°) & Running-Fix advance distance (Speed × Δt).",

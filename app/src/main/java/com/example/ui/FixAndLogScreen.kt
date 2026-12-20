@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.GpsFixed
 import androidx.compose.material.icons.outlined.Storage
+import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -66,15 +69,19 @@ import com.example.almanac.CelestialBody
 import com.example.almanac.ObservedLimb
 import com.example.data.FixSessionRecord
 import com.example.data.SightRecord
+import com.example.navigation.CelestialFixSolver
 import com.example.ui.components.FarleyMotionControlCard
 import com.example.ui.components.FarleyWorksheetCard
 import com.example.ui.components.FixSessionDialog
 import com.example.ui.components.PlottingSheetCanvas
+import com.example.ui.components.ReassignBodyDialog
+import com.example.ui.theme.lopColorForIndex
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
@@ -94,6 +101,7 @@ fun FixAndLogScreen(
     onToggleSightInFix: (SightRecord) -> Unit,
     onAssignSightToFix: (String, String) -> Unit,
     onUpdateSightNotes: (String, String) -> Unit,
+    onReassignSightBody: (SightRecord, CelestialBody, ObservedLimb) -> Unit,
     onDeleteSight: (String) -> Unit,
     onLogManualSight: (CelestialBody, ObservedLimb, Double, Double, String, Double) -> Unit
 ) {
@@ -101,6 +109,7 @@ fun FixAndLogScreen(
     var showNewFixDialog by remember { mutableStateOf(false) }
     var editingFixSession by remember { mutableStateOf<FixSessionRecord?>(null) }
     var editingSight by remember { mutableStateOf<SightRecord?>(null) }
+    var reassigningSight by remember { mutableStateOf<SightRecord?>(null) }
 
     val utcFmt = remember {
         SimpleDateFormat("MMM dd • HH:mm:ss 'UTC'", Locale.US).apply {
@@ -111,6 +120,19 @@ fun FixAndLogScreen(
     val fixSolution = activeFixState.fixSolution
     val sightsInActiveFix = activeFixState.sightsInActiveFix
     val activeCount = sightsInActiveFix.count { it.includedInFix }
+    val nightVisionRed = liveState.settings.nightVisionRed
+    val lopColorBySightId = remember(fixSolution, nightVisionRed) {
+        buildMap {
+            fixSolution?.reductionsAtFix?.forEachIndexed { idx, red ->
+                val key = red.sight.id.ifBlank { red.sight.observedAtEpochMs.toString() }
+                put(key, lopColorForIndex(idx, nightVisionRed))
+            }
+        }
+    }
+    val activeAssumedLat = activeFixState.activeSession?.assumedLatDeg
+        ?: if (liveState.phoneLocation.available) liveState.phoneLocation.latitude else liveState.settings.drLatDeg
+    val activeAssumedLon = activeFixState.activeSession?.assumedLonDeg
+        ?: if (liveState.phoneLocation.available) liveState.phoneLocation.longitude else liveState.settings.drLonDeg
 
     Box(
         modifier = Modifier
@@ -372,14 +394,42 @@ fun FixAndLogScreen(
                             drLonDeg = activeFixState.assumedLonDeg,
                             fix = fixSolution,
                             phoneLatDeg = if (liveState.phoneLocation.available) liveState.phoneLocation.latitude else null,
-                            phoneLonDeg = if (liveState.phoneLocation.available) liveState.phoneLocation.longitude else null
+                            phoneLonDeg = if (liveState.phoneLocation.available) liveState.phoneLocation.longitude else null,
+                            nightVisionRed = nightVisionRed
                         )
+
+                        if (fixSolution != null && fixSolution.reductionsAtFix.isNotEmpty()) {
+                            LazyRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                itemsIndexed(fixSolution.reductionsAtFix) { idx, red ->
+                                    val lopColor = lopColorForIndex(idx, nightVisionRed)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .background(lopColor, CircleShape)
+                                        )
+                                        Text(
+                                            text = red.sight.bodyName.ifBlank { red.sight.bodyId },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = lopColor
+                                        )
+                                    }
+                                }
+                            }
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceEvenly
                         ) {
-                            LegendDot("LOP", MaterialTheme.colorScheme.primary)
+                            LegendDot("LOP ⟂→Body", MaterialTheme.colorScheme.primary)
                             LegendDot("Fix △", MaterialTheme.colorScheme.secondary)
                             LegendDot("GPS +", MaterialTheme.colorScheme.tertiary)
                             LegendDot("AP ○", MaterialTheme.colorScheme.onSurfaceVariant)
@@ -521,12 +571,30 @@ fun FixAndLogScreen(
                             sightsInActiveFix,
                             key = { it.id.ifBlank { it.observedAtEpochMs.toString() } }
                         ) { sight ->
+                            val offsetNm = remember(
+                                sight.id,
+                                sight.observedAltDeg,
+                                sight.ghaDeg,
+                                sight.decDeg,
+                                activeAssumedLat,
+                                activeAssumedLon
+                            ) {
+                                CelestialFixSolver.reduceSight(
+                                    sight = sight,
+                                    assumedLatDeg = activeAssumedLat,
+                                    assumedLonDeg = activeAssumedLon
+                                ).interceptNm
+                            }
+                            val sightKey = sight.id.ifBlank { sight.observedAtEpochMs.toString() }
                             SightRecordCard(
                                 sight = sight,
                                 formattedTime = utcFmt.format(Date(sight.observedAtEpochMs)),
+                                offsetNm = offsetNm,
+                                lopColor = lopColorBySightId[sightKey],
                                 availableSessions = activeFixState.sessions,
                                 onToggleInFix = { onToggleSightInFix(sight) },
                                 onAssignToFix = { targetFixId -> onAssignSightToFix(sight.id, targetFixId) },
+                                onReassignBody = { reassigningSight = sight },
                                 onEditNotes = { editingSight = sight },
                                 onDelete = { onDeleteSight(sight.id) }
                             )
@@ -608,15 +676,32 @@ fun FixAndLogScreen(
             }
         )
     }
+
+    val currentReassign = reassigningSight
+    if (currentReassign != null) {
+        ReassignBodyDialog(
+            sight = currentReassign,
+            assumedLatDeg = activeAssumedLat,
+            assumedLonDeg = activeAssumedLon,
+            onDismiss = { reassigningSight = null },
+            onConfirm = { newBody, newLimb ->
+                onReassignSightBody(currentReassign, newBody, newLimb)
+                reassigningSight = null
+            }
+        )
+    }
 }
 
 @Composable
 private fun SightRecordCard(
     sight: SightRecord,
     formattedTime: String,
+    offsetNm: Double,
+    lopColor: androidx.compose.ui.graphics.Color?,
     availableSessions: List<FixSessionRecord>,
     onToggleInFix: () -> Unit,
     onAssignToFix: (String) -> Unit,
+    onReassignBody: () -> Unit,
     onEditNotes: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -629,10 +714,10 @@ private fun SightRecordCard(
             .fillMaxWidth()
             .border(
                 width = 1.dp,
-                color = if (sight.includedInFix) {
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-                } else {
-                    MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                color = when {
+                    lopColor != null -> lopColor.copy(alpha = 0.65f)
+                    sight.includedInFix -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                    else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
                 },
                 shape = RoundedCornerShape(14.dp)
             )
@@ -662,6 +747,13 @@ private fun SightRecordCard(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            if (lopColor != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(9.dp)
+                                        .background(lopColor, CircleShape)
+                                )
+                            }
                             Text(
                                 text = "${sight.bodyName} (${sight.limb})",
                                 style = MaterialTheme.typography.titleSmall,
@@ -731,6 +823,16 @@ private fun SightRecordCard(
                             }
                         }
                     }
+                    IconButton(
+                        onClick = onReassignBody,
+                        modifier = Modifier.testTag("reassign_body_${sight.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.SwapHoriz,
+                            contentDescription = "Change celestial body",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     IconButton(onClick = onEditNotes) {
                         Icon(
                             imageVector = Icons.Outlined.EditNote,
@@ -751,7 +853,17 @@ private fun SightRecordCard(
                 }
             }
 
-            // Core Sight Data: Alt (Hs & Ho), Azimuth, Almanac GHA/Dec
+            // Core Sight Data: Alt (Ho), Alt (Ha), Azimuth, Offset (nm from AP)
+            val offsetLabel = if (abs(offsetNm) >= 1000.0) {
+                String.format(Locale.US, "%+.0f nm", offsetNm)
+            } else {
+                String.format(Locale.US, "%+.1f nm", offsetNm)
+            }
+            val offsetColor = when {
+                abs(offsetNm) > 60.0 -> MaterialTheme.colorScheme.error
+                abs(offsetNm) <= 15.0 -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.onSurface
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -763,9 +875,9 @@ private fun SightRecordCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 DataCell("Alt (Ho)", AlmanacEngine.formatDegMin(sight.observedAltDeg))
-                DataCell("Hs Raw", AlmanacEngine.formatDegMin(sight.sextantAltDeg))
+                DataCell("Alt (Ha)", AlmanacEngine.formatDegMin(sight.sextantAltDeg))
                 DataCell("Azimuth", String.format(Locale.US, "%05.1f°", sight.azimuthDeg))
-                DataCell("Damp τ", String.format(Locale.US, "%.1fs", sight.dampingTauSec))
+                DataCell("Offset", offsetLabel, valueColor = offsetColor)
             }
 
             // Recorded Phone Latitude & Longitude at time of sight
@@ -815,7 +927,11 @@ private fun SightRecordCard(
 }
 
 @Composable
-private fun DataCell(label: String, value: String) {
+private fun DataCell(
+    label: String,
+    value: String,
+    valueColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.onSurface
+) {
     Column {
         Text(
             text = label,
@@ -825,7 +941,7 @@ private fun DataCell(label: String, value: String) {
         Text(
             text = value,
             style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurface
+            color = valueColor
         )
     }
 }
@@ -893,7 +1009,7 @@ private fun ManualSightDialog(
                 OutlinedTextField(
                     value = altText,
                     onValueChange = { altText = it },
-                    label = { Text("Sextant Altitude Hs (deg)") },
+                    label = { Text("Apparent Altitude Ha (deg)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()

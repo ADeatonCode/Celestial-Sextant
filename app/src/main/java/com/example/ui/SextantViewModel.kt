@@ -108,23 +108,30 @@ data class LiveSextantUiState(
     val settings: SextantSettings = SextantSettings(),
     val sensor: SensorTelemetry = SensorTelemetry(),
     val phoneLocation: PhoneLocationState = PhoneLocationState(),
-    val ephemeris: EphemerisData = AlmanacEngine.computeEphemeris(
-        AlmanacEngine.catalog.first(),
-        System.currentTimeMillis(),
-        AlmanacStandard.USNO
-    ),
-    val altitudeCorrection: AltitudeCorrectionBreakdown = AlmanacEngine.correctAltitude(
-        sextantAltDeg = 0.0,
-        limb = ObservedLimb.LOWER,
-        ephemeris = AlmanacEngine.computeEphemeris(
-            AlmanacEngine.catalog.first(),
-            System.currentTimeMillis(),
-            AlmanacStandard.USNO
-        ),
+    val ephemeris: EphemerisData = EphemerisData(
+        body = AlmanacEngine.catalog.first(),
+        epochMs = 0L,
         standard = AlmanacStandard.USNO,
+        julianDate = 2451545.0,
+        ghaAriesDeg = 0.0,
+        ghaDeg = 0.0,
+        decDeg = 0.0,
+        shaDeg = null,
+        semiDiameterArcMin = 16.0,
+        horizontalParallaxArcMin = 0.15,
+        vCorrectionArcMinPerHr = 0.0,
+        dCorrectionArcMinPerHr = 0.0,
+        equationOfTimeMin = 0.0
+    ),
+    val altitudeCorrection: AltitudeCorrectionBreakdown = AltitudeCorrectionBreakdown(
+        sextantAltDeg = 0.0,
         indexErrorArcMin = 0.0,
-        heightOfEyeMeters = 2.0,
-        artificialHorizon = true
+        dipArcMin = 0.0,
+        apparentAltDeg = 0.0,
+        refractionArcMin = 0.0,
+        semiDiameterArcMin = 0.0,
+        parallaxArcMin = 0.0,
+        observedAltDeg = 0.0
     ),
     val predictedHcDeg: Double = 0.0,
     val predictedZnDeg: Double = 0.0,
@@ -158,6 +165,26 @@ class SextantViewModel(
     private var cachedDeclinationLon = Double.NaN
     private var cachedDeclinationEpochMs = 0L
     private var cachedDeclinationDeg = 0.0
+
+    // Cached 1 Hz sky snapshot for all 64 Almanac bodies (avoids recomputing 64 ephemerides at 30 Hz)
+    private data class SkyCacheKey(
+        val utcEpochMs: Long,
+        val latQuantized: Int,
+        val lonQuantized: Int,
+        val standard: AlmanacStandard,
+        val tempQuantized: Int,
+        val pressQuantized: Int,
+        val elevQuantized: Int,
+        val selectedBodyId: String
+    )
+    private data class CachedSkySnapshot(
+        val key: SkyCacheKey,
+        val selectedEphemeris: EphemerisData,
+        val predictedHcDeg: Double,
+        val predictedZnDeg: Double,
+        val visibleBodies: List<SkyOverlayBody>
+    )
+    private var cachedSky: CachedSkySnapshot? = null
 
     val settings: StateFlow<SextantSettings> = preferencesRepository.settingsFlow
         .stateIn(
@@ -227,23 +254,6 @@ class SextantViewModel(
         cameraAndCapture
     ) { inputs, sensor, phoneLoc, (vFovDeg, burst, banner) ->
         val effectiveLimb = if (inputs.body.hasDiskLimb) inputs.limb else ObservedLimb.CENTER
-        val ephemeris = AlmanacEngine.computeEphemeris(
-            body = inputs.body,
-            epochMs = inputs.utc,
-            standard = inputs.prefs.almanacStandard
-        )
-        val hsDeg = (sensor.dampenedAltitudeDeg + inputs.trim).coerceIn(-89.5, 90.0)
-        val correction = AlmanacEngine.correctAltitude(
-            sextantAltDeg = hsDeg,
-            limb = effectiveLimb,
-            ephemeris = ephemeris,
-            standard = inputs.prefs.almanacStandard,
-            indexErrorArcMin = inputs.prefs.indexErrorArcMin,
-            heightOfEyeMeters = inputs.prefs.heightOfEyeMeters,
-            artificialHorizon = inputs.prefs.artificialHorizon,
-            temperatureCelsius = inputs.prefs.temperatureCelsius,
-            pressureHpa = inputs.prefs.pressureHpa
-        )
 
         val refLat = if (phoneLoc.available) phoneLoc.latitude else inputs.prefs.drLatDeg
         val refLon = if (phoneLoc.available) phoneLoc.longitude else inputs.prefs.drLonDeg
@@ -265,6 +275,93 @@ class SextantViewModel(
             sensorEngine.setMagneticDeclination(cachedDeclinationDeg)
         }
 
+        // Recompute all 64 Almanac bodies only at 1 Hz (or when position/standard/weather/target changes)
+        val skyKey = SkyCacheKey(
+            utcEpochMs = inputs.utc,
+            latQuantized = (refLat * 10_000.0).toInt(),
+            lonQuantized = (refLon * 10_000.0).toInt(),
+            standard = inputs.prefs.almanacStandard,
+            tempQuantized = (inputs.prefs.temperatureCelsius * 10.0).toInt(),
+            pressQuantized = (inputs.prefs.pressureHpa * 10.0).toInt(),
+            elevQuantized = (inputs.prefs.observerElevationMeters * 10.0).toInt(),
+            selectedBodyId = inputs.body.id
+        )
+        val skySnapshot = cachedSky?.takeIf { it.key == skyKey } ?: run {
+            val selectedEp = AlmanacEngine.computeEphemeris(
+                body = inputs.body,
+                epochMs = inputs.utc,
+                standard = inputs.prefs.almanacStandard
+            )
+            val (_, pHc, pZn) = CelestialFixSolver.computeHcAndZn(
+                latDeg = refLat,
+                lonDeg = refLon,
+                ghaDeg = selectedEp.ghaDeg,
+                decDeg = selectedEp.decDeg
+            )
+            val visible = AlmanacEngine.catalog.mapNotNull { body ->
+                val ep = if (body.id == inputs.body.id) {
+                    selectedEp
+                } else {
+                    AlmanacEngine.computeEphemeris(body, inputs.utc, inputs.prefs.almanacStandard)
+                }
+                val (_, bHc, bZn) = CelestialFixSolver.computeHcAndZn(
+                    latDeg = refLat,
+                    lonDeg = refLon,
+                    ghaDeg = ep.ghaDeg,
+                    decDeg = ep.decDeg
+                )
+                val isTarget = body.id == inputs.body.id
+                if (bHc >= -3.0 || isTarget) {
+                    val apparentAlt = AlmanacEngine.apparentSkyAltitudeDeg(
+                        hcDeg = bHc,
+                        ephemeris = ep,
+                        standard = inputs.prefs.almanacStandard,
+                        temperatureCelsius = inputs.prefs.temperatureCelsius,
+                        pressureHpa = inputs.prefs.pressureHpa,
+                        observerLatDeg = refLat,
+                        observerElevationMeters = inputs.prefs.observerElevationMeters
+                    )
+                    SkyOverlayBody(
+                        id = body.id,
+                        displayName = body.displayName(inputs.prefs.almanacStandard),
+                        hcDeg = bHc,
+                        apparentAltDeg = apparentAlt,
+                        znDeg = bZn,
+                        magnitude = body.magnitude,
+                        angularDiameterArcMin = if (body.hasDiskLimb) ep.semiDiameterArcMin * 2.0 else 0.0,
+                        isDisk = body.hasDiskLimb,
+                        isSelectedTarget = isTarget,
+                        angularDistanceDeg = 180.0
+                    )
+                } else {
+                    null
+                }
+            }
+            CachedSkySnapshot(
+                key = skyKey,
+                selectedEphemeris = selectedEp,
+                predictedHcDeg = pHc,
+                predictedZnDeg = pZn,
+                visibleBodies = visible
+            ).also { cachedSky = it }
+        }
+
+        val ephemeris = skySnapshot.selectedEphemeris
+        val hsDeg = (sensor.dampenedAltitudeDeg + inputs.trim).coerceIn(-89.5, 90.0)
+        val correction = AlmanacEngine.correctAltitude(
+            sextantAltDeg = hsDeg,
+            limb = effectiveLimb,
+            ephemeris = ephemeris,
+            standard = inputs.prefs.almanacStandard,
+            indexErrorArcMin = inputs.prefs.indexErrorArcMin,
+            heightOfEyeMeters = 0.0,
+            artificialHorizon = true,
+            temperatureCelsius = inputs.prefs.temperatureCelsius,
+            pressureHpa = inputs.prefs.pressureHpa,
+            observerLatDeg = refLat,
+            observerElevationMeters = inputs.prefs.observerElevationMeters
+        )
+
         // Calibrated optical pointing (applies saved Index Error & Compass Bias)
         val calibratedTrackingAltDeg = (
             sensor.trackingAltitudeDeg + inputs.trim + inputs.prefs.indexErrorArcMin / 60.0
@@ -272,58 +369,20 @@ class SextantViewModel(
         val calibratedTrackingAzDeg = BackCameraOrientationMath.normalizeAzimuth(
             sensor.trackingAzimuthDeg + inputs.prefs.azimuthBiasDeg
         )
+        val calibratedDampedAltDeg = correction.apparentAltDeg.coerceIn(-89.5, 89.5)
         val calibratedDampedAzDeg = BackCameraOrientationMath.normalizeAzimuth(
             sensor.azimuthDeg + inputs.prefs.azimuthBiasDeg
         )
 
-        val (_, predHc, predZn) = CelestialFixSolver.computeHcAndZn(
-            latDeg = refLat,
-            lonDeg = refLon,
-            ghaDeg = ephemeris.ghaDeg,
-            decDeg = ephemeris.decDeg
-        )
-
-        val cosAlt = cos(calibratedTrackingAltDeg.coerceIn(-80.0, 80.0) * (PI / 180.0)).coerceAtLeast(0.18)
-        val skyOverlay = AlmanacEngine.catalog.mapNotNull { body ->
-            val ep = if (body.id == inputs.body.id) {
-                ephemeris
-            } else {
-                AlmanacEngine.computeEphemeris(body, inputs.utc, inputs.prefs.almanacStandard)
-            }
-            val (_, bHc, bZn) = CelestialFixSolver.computeHcAndZn(
-                latDeg = refLat,
-                lonDeg = refLon,
-                ghaDeg = ep.ghaDeg,
-                decDeg = ep.decDeg
-            )
-            val isTarget = body.id == inputs.body.id
-            if (bHc >= -3.0 || isTarget) {
-                val apparentAlt = AlmanacEngine.apparentSkyAltitudeDeg(
-                    hcDeg = bHc,
-                    ephemeris = ep,
-                    standard = inputs.prefs.almanacStandard,
-                    temperatureCelsius = inputs.prefs.temperatureCelsius,
-                    pressureHpa = inputs.prefs.pressureHpa
-                )
-                val dAz = BackCameraOrientationMath.wrapSignedDegrees(bZn - calibratedTrackingAzDeg)
-                val dAlt = apparentAlt - calibratedTrackingAltDeg
-                val horizDeg = dAz * cosAlt
-                val angDist = sqrt(horizDeg * horizDeg + dAlt * dAlt)
-                SkyOverlayBody(
-                    id = body.id,
-                    displayName = body.displayName(inputs.prefs.almanacStandard),
-                    hcDeg = bHc,
-                    apparentAltDeg = apparentAlt,
-                    znDeg = bZn,
-                    magnitude = body.magnitude,
-                    angularDiameterArcMin = if (body.hasDiskLimb) ep.semiDiameterArcMin * 2.0 else 0.0,
-                    isDisk = body.hasDiskLimb,
-                    isSelectedTarget = isTarget,
-                    angularDistanceDeg = angDist
-                )
-            } else {
-                null
-            }
+        // Use damped pointing for Closest target distance so brief thumb-tap jolts
+        // never flip Closest onto a neighboring star right as the user taps.
+        val cosAlt = cos(calibratedDampedAltDeg.coerceIn(-80.0, 80.0) * (PI / 180.0)).coerceAtLeast(0.18)
+        val skyOverlay = skySnapshot.visibleBodies.map { body ->
+            val dAz = BackCameraOrientationMath.wrapSignedDegrees(body.znDeg - calibratedDampedAzDeg)
+            val dAlt = body.apparentAltDeg - calibratedDampedAltDeg
+            val horizDeg = dAz * cosAlt
+            val angDist = sqrt(horizDeg * horizDeg + dAlt * dAlt)
+            body.copy(angularDistanceDeg = angDist)
         }
 
         LiveSextantUiState(
@@ -340,8 +399,8 @@ class SextantViewModel(
             phoneLocation = phoneLoc,
             ephemeris = ephemeris,
             altitudeCorrection = correction,
-            predictedHcDeg = predHc,
-            predictedZnDeg = predZn,
+            predictedHcDeg = skySnapshot.predictedHcDeg,
+            predictedZnDeg = skySnapshot.predictedZnDeg,
             skyOverlayBodies = skyOverlay,
             burstCapture = burst,
             statusBanner = banner
@@ -749,10 +808,12 @@ class SextantViewModel(
                     limb = effectiveLimb,
                     ephemeris = ephemeris,
                     standard = prefs.almanacStandard,
-                    heightOfEyeMeters = prefs.heightOfEyeMeters,
-                    artificialHorizon = prefs.artificialHorizon,
+                    heightOfEyeMeters = 0.0,
+                    artificialHorizon = true,
                     temperatureCelsius = prefs.temperatureCelsius,
-                    pressureHpa = prefs.pressureHpa
+                    pressureHpa = prefs.pressureHpa,
+                    observerLatDeg = refLat,
+                    observerElevationMeters = prefs.observerElevationMeters
                 )
                 val solvedAzBiasDeg = BackCameraOrientationMath.wrapSignedDegrees(
                     trueZnDeg - measuredUnbiasedAzDeg
@@ -761,13 +822,14 @@ class SextantViewModel(
                 preferencesRepository.updateSettings {
                     it.copy(
                         indexErrorArcMin = solvedIeArcMin,
-                        azimuthBiasDeg = solvedAzBiasDeg
+                        azimuthBiasDeg = solvedAzBiasDeg,
+                        isOpticallyCalibrated = true
                     )
                 }
 
                 _statusBanner.value = String.format(
                     Locale.US,
-                    "Aligned to %s%s • IE %+.1f' • Compass %+.1f°",
+                    "Aligned to %s%s • IE %+.1f' • Compass %+.1f° (Labels only)",
                     body.displayName(prefs.almanacStandard),
                     limbTag,
                     solvedIeArcMin,
@@ -783,7 +845,11 @@ class SextantViewModel(
         _micrometerTrimDeg.value = 0.0
         viewModelScope.launch {
             preferencesRepository.updateSettings {
-                it.copy(indexErrorArcMin = 0.0, azimuthBiasDeg = 0.0)
+                it.copy(
+                    indexErrorArcMin = 0.0,
+                    azimuthBiasDeg = 0.0,
+                    isOpticallyCalibrated = false
+                )
             }
             _statusBanner.value = "Optical calibration reset (IE 0.0' • Compass Bias 0.0°)."
         }
@@ -796,10 +862,16 @@ class SextantViewModel(
             return
         }
         viewModelScope.launch {
+            val gpsElevMeters = if (loc.hasAltitude) loc.altitudeMeters.coerceIn(0.0, 9000.0) else null
             preferencesRepository.updateSettings {
-                it.copy(drLatDeg = loc.latitude, drLonDeg = loc.longitude)
+                it.copy(
+                    drLatDeg = loc.latitude,
+                    drLonDeg = loc.longitude,
+                    observerElevationMeters = gpsElevMeters ?: it.observerElevationMeters
+                )
             }
-            _statusBanner.value = "DR synced to Phone GPS (${AlmanacEngine.formatLat(loc.latitude)}, ${AlmanacEngine.formatLon(loc.longitude)})."
+            val elevNote = gpsElevMeters?.let { String.format(Locale.US, " • Elev %.0f m", it) } ?: ""
+            _statusBanner.value = "DR synced to Phone GPS (${AlmanacEngine.formatLat(loc.latitude)}, ${AlmanacEngine.formatLon(loc.longitude)}$elevNote)."
         }
     }
 
@@ -812,9 +884,16 @@ class SextantViewModel(
      * (accounting for actual camera FOV and zoomRatio) and immediately shoots & saves the
      * dampened sight with that body's name and USNO/IMCCE ephemeris.
      */
-    fun captureClosestInHudCircle(zoomRatio: Float) {
+    fun captureClosestInHudCircle(zoomRatio: Float, lockedBodyId: String? = null) {
         if (_burstCapture.value.capturing) return
-        val hudRadiusDeg = (liveState.value.cameraVerticalFovDeg * 0.16) / zoomRatio.coerceIn(1f, 6f)
+        if (!lockedBodyId.isNullOrBlank()) {
+            val lockedBody = AlmanacEngine.bodyById(lockedBodyId)
+            selectBody(lockedBody)
+            captureDampedSight(overrideBody = lockedBody)
+            return
+        }
+
+        val hudRadiusDeg = (liveState.value.cameraVerticalFovDeg * 0.14) / zoomRatio.coerceIn(1f, 12f)
         val bodies = liveState.value.skyOverlayBodies
         val closestInCircle = bodies
             .filter { it.angularDistanceDeg <= hudRadiusDeg }
@@ -826,12 +905,10 @@ class SextantViewModel(
             captureDampedSight(overrideBody = matchedBody)
         } else {
             val nearestOverall = bodies.minByOrNull { it.angularDistanceDeg }
-            if (nearestOverall != null) {
-                val nearestBody = AlmanacEngine.bodyById(nearestOverall.id)
-                selectBody(nearestBody)
-                _statusBanner.value = "No object inside HUD circle — locked to nearest: ${nearestOverall.displayName} (${String.format(Locale.US, "%.1f°", nearestOverall.angularDistanceDeg)} away). Center it in the ring and tap Closest."
+            _statusBanner.value = if (nearestOverall != null) {
+                "No object inside HUD ring (nearest is ${nearestOverall.displayName}, ${String.format(Locale.US, "%.1f°", nearestOverall.angularDistanceDeg)} away). Center target in the ring or tap its chip."
             } else {
-                _statusBanner.value = "No celestial body currently inside the HUD circle."
+                "No celestial body currently inside the HUD ring."
             }
         }
     }
@@ -862,11 +939,12 @@ class SextantViewModel(
             val jitterSamples = mutableListOf<Double>()
             val startEpoch = System.currentTimeMillis()
 
+            val bodyLabel = lockedBody.displayName(settings.value.almanacStandard)
             _burstCapture.value = BurstCaptureState(
                 capturing = true,
                 progress = 0f,
                 sampleCount = 0,
-                label = "Averaging (0/$totalSamples)…"
+                label = "$bodyLabel (0/$totalSamples)…"
             )
             try {
                 for (i in 1..totalSamples) {
@@ -881,7 +959,7 @@ class SextantViewModel(
                         capturing = true,
                         progress = i.toFloat() / totalSamples.toFloat(),
                         sampleCount = i,
-                        label = "Averaging ($i/$totalSamples)…"
+                        label = "$bodyLabel ($i/$totalSamples)…"
                     )
                     delay(100L)
                 }
@@ -897,6 +975,8 @@ class SextantViewModel(
                 )
                 val meanJitter = jitterSamples.average()
 
+                val phoneLoc = locationTracker.locationState.value
+                val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
                 val body = lockedBody
                 val limb = lockedLimb
                 val ephemeris = AlmanacEngine.computeEphemeris(body, midEpoch, prefs.almanacStandard)
@@ -906,13 +986,13 @@ class SextantViewModel(
                     ephemeris = ephemeris,
                     standard = prefs.almanacStandard,
                     indexErrorArcMin = prefs.indexErrorArcMin,
-                    heightOfEyeMeters = prefs.heightOfEyeMeters,
-                    artificialHorizon = prefs.artificialHorizon,
+                    heightOfEyeMeters = 0.0,
+                    artificialHorizon = true,
                     temperatureCelsius = prefs.temperatureCelsius,
-                    pressureHpa = prefs.pressureHpa
+                    pressureHpa = prefs.pressureHpa,
+                    observerLatDeg = refLat,
+                    observerElevationMeters = prefs.observerElevationMeters
                 )
-
-                val phoneLoc = locationTracker.locationState.value
                 val record = SightRecord(
                     userId = currentUserId,
                     fixId = targetFixId,
@@ -921,7 +1001,7 @@ class SextantViewModel(
                     limb = limb.code,
                     almanacStandard = prefs.almanacStandard.code,
                     observedAtEpochMs = midEpoch,
-                    sextantAltDeg = meanHsDeg,
+                    sextantAltDeg = correction.apparentAltDeg,
                     observedAltDeg = correction.observedAltDeg,
                     azimuthDeg = calibratedAzDeg,
                     phoneLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg,
@@ -966,19 +1046,22 @@ class SextantViewModel(
             val sightEpochMs = (System.currentTimeMillis() - offsetMs).coerceAtLeast(1_000L)
             val prefs = settings.value
             val effectiveLimb = if (body.hasDiskLimb) limb else ObservedLimb.CENTER
+            val phoneLoc = locationTracker.locationState.value
+            val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
             val ephemeris = AlmanacEngine.computeEphemeris(body, sightEpochMs, prefs.almanacStandard)
             val correction = AlmanacEngine.correctAltitude(
                 sextantAltDeg = sextantAltDeg,
                 limb = effectiveLimb,
                 ephemeris = ephemeris,
                 standard = prefs.almanacStandard,
-                indexErrorArcMin = prefs.indexErrorArcMin,
-                heightOfEyeMeters = prefs.heightOfEyeMeters,
-                artificialHorizon = prefs.artificialHorizon,
+                indexErrorArcMin = 0.0,
+                heightOfEyeMeters = 0.0,
+                artificialHorizon = true,
                 temperatureCelsius = prefs.temperatureCelsius,
-                pressureHpa = prefs.pressureHpa
+                pressureHpa = prefs.pressureHpa,
+                observerLatDeg = refLat,
+                observerElevationMeters = prefs.observerElevationMeters
             )
-            val phoneLoc = locationTracker.locationState.value
             val activeFix = activeFixState.value
             val record = SightRecord(
                 userId = currentUserId,
@@ -988,7 +1071,7 @@ class SextantViewModel(
                 limb = effectiveLimb.code,
                 almanacStandard = prefs.almanacStandard.code,
                 observedAtEpochMs = sightEpochMs,
-                sextantAltDeg = sextantAltDeg,
+                sextantAltDeg = correction.apparentAltDeg,
                 observedAltDeg = correction.observedAltDeg,
                 azimuthDeg = AlmanacEngine.normalizeDegrees(azimuthDeg),
                 phoneLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg,
@@ -1027,6 +1110,56 @@ class SextantViewModel(
             val res = sightRepository.updateSightNotes(sightId, notes)
             if (res.isFailure) {
                 _statusBanner.value = "Could not update note: ${res.exceptionOrNull()?.localizedMessage}"
+            }
+        }
+    }
+
+    /**
+     * Reassigns an already-logged sight to a different celestial body and recomputes
+     * exact GHA, Dec, Refraction, PA, SD, and Ho at the sight's original UTC timestamp.
+     */
+    fun reassignSightBody(
+        sight: SightRecord,
+        newBody: CelestialBody,
+        newLimb: ObservedLimb
+    ) {
+        if (sight.id.isBlank()) return
+        viewModelScope.launch {
+            val prefs = settings.value
+            val standard = AlmanacStandard.fromCode(sight.almanacStandard)
+            val effectiveLimb = if (newBody.hasDiskLimb) newLimb else ObservedLimb.CENTER
+            val ephemeris = AlmanacEngine.computeEphemeris(
+                body = newBody,
+                epochMs = sight.observedAtEpochMs,
+                standard = standard
+            )
+            val correction = AlmanacEngine.correctAltitude(
+                sextantAltDeg = sight.sextantAltDeg,
+                limb = effectiveLimb,
+                ephemeris = ephemeris,
+                standard = standard,
+                indexErrorArcMin = 0.0,
+                heightOfEyeMeters = 0.0,
+                artificialHorizon = true,
+                temperatureCelsius = prefs.temperatureCelsius,
+                pressureHpa = prefs.pressureHpa,
+                observerLatDeg = if (sight.phoneLocationAvailable) sight.phoneLat else prefs.drLatDeg,
+                observerElevationMeters = prefs.observerElevationMeters
+            )
+            val displayName = newBody.displayName(standard)
+            val res = sightRepository.reassignSightBody(
+                sightId = sight.id,
+                bodyId = newBody.id,
+                bodyName = displayName,
+                limb = effectiveLimb.code,
+                observedAltDeg = correction.observedAltDeg,
+                ghaDeg = ephemeris.ghaDeg,
+                decDeg = ephemeris.decDeg
+            )
+            _statusBanner.value = if (res.isSuccess) {
+                "Reassigned sight to $displayName • Ho ${AlmanacEngine.formatDegMin(correction.observedAltDeg)}"
+            } else {
+                "Could not reassign body: ${res.exceptionOrNull()?.localizedMessage}"
             }
         }
     }
