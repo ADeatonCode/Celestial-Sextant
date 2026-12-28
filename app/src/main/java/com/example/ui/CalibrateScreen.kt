@@ -20,9 +20,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.BugReport
+import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.MyLocation
+import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -67,6 +70,10 @@ fun CalibrateScreen(
     onSyncDrFromPhoneGps: () -> Unit,
     onOpenHelp: () -> Unit,
     onOpenDebugBenchmark: () -> Unit = {},
+    isOfflineMode: Boolean = false,
+    pendingOfflineCounts: Pair<Int, Int> = 0 to 0,
+    onSyncOfflineToCloud: () -> Unit = {},
+    onExitOfflineToSignIn: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     val settings = liveState.settings
@@ -508,24 +515,75 @@ fun CalibrateScreen(
                 }
             }
 
-            // Card 6: Shows which Google account is signed in + Sign Out button.
+            // Card 6: Cloud account status, offline mode status, and one-tap offline-to-cloud sync.
             item {
-                CalibrationCard(title = "Navigator Cloud Account") {
-                    Text(
-                        text = "Signed in as ${userEmail ?: "Authenticated Navigator"}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedButton(
-                        onClick = onSignOut,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("sign_out_button")
-                    ) {
-                        Icon(Icons.AutoMirrored.Outlined.Logout, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Sign Out")
+                if (isOfflineMode) {
+                    CalibrationCard(title = "Offline Local Mode") {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.WifiOff,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary
+                            )
+                            Text(
+                                text = "Working fully offline — no internet needed.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "All sights, fixes, calibration, Almanac tables, and Lunars stay saved on this phone across restarts. Sign in later when back on shore to sync your logbook to Cloud Firestore.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Button(
+                            onClick = onExitOfflineToSignIn,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("offline_sign_in_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Outlined.Login, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Sign in with Google to Sync")
+                        }
+                    }
+                } else {
+                    val (pendingFixes, pendingSights) = pendingOfflineCounts
+                    CalibrationCard(title = "Navigator Cloud Account") {
+                        Text(
+                            text = "Signed in as ${userEmail ?: "Authenticated Navigator"}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (pendingFixes > 0 || pendingSights > 0) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(
+                                onClick = onSyncOfflineToCloud,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("sync_offline_to_cloud_button")
+                            ) {
+                                Icon(Icons.Outlined.CloudUpload, contentDescription = null)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Sync Offline Data ($pendingFixes fix, $pendingSights sight)")
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = onSignOut,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("sign_out_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Outlined.Logout, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Sign Out")
+                        }
                     }
                 }
             }

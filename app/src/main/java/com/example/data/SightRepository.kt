@@ -26,7 +26,7 @@ import kotlinx.coroutines.tasks.await
 class SightRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
-) {
+) : SightLogStore {
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
@@ -49,7 +49,7 @@ class SightRepository(
     }
 
     // Watches your list of Fix Sessions in real time so screen updates happen automatically.
-    fun observeFixSessions(userId: String): Flow<List<FixSessionRecord>> = flow {
+    override fun observeFixSessions(userId: String): Flow<List<FixSessionRecord>> = flow {
         val uid = requireUserId()
         check(uid == userId) { "Signed-in user mismatch for fix session observation." }
         val path = "users/$uid/fixes"
@@ -80,7 +80,7 @@ class SightRepository(
     }
 
     // Creates a brand-new Fix Session card in your cloud folder.
-    suspend fun createFixSession(session: FixSessionRecord): Result<String> {
+    override suspend fun createFixSession(session: FixSessionRecord): Result<String> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/fixes"
         return try {
             val uid = requireUserId()
@@ -115,7 +115,7 @@ class SightRepository(
     }
 
     // Updates the name, speed, course, guess location, or notes on a Fix Session.
-    suspend fun updateFixSession(
+    override suspend fun updateFixSession(
         fixId: String,
         name: String,
         runningFix: Boolean,
@@ -157,7 +157,7 @@ class SightRepository(
         }
     }
 
-    suspend fun deleteFixSession(fixId: String): Result<Unit> {
+    override suspend fun deleteFixSession(fixId: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/fixes/$fixId"
         return try {
             val uid = requireUserId()
@@ -174,7 +174,7 @@ class SightRepository(
         }
     }
 
-    fun observeSights(userId: String): Flow<List<SightRecord>> = flow {
+    override fun observeSights(userId: String): Flow<List<SightRecord>> = flow {
         val uid = requireUserId()
         check(uid == userId) { "Signed-in user mismatch for sight observation." }
         val path = "users/$uid/sights"
@@ -206,16 +206,16 @@ class SightRepository(
 
     // Saves one new star, planet, Moon, or Sun sight into your cloud logbook.
     // Guards against non-finite values and avoids hanging indefinitely when offline outdoors.
-    suspend fun saveSight(sight: SightRecord): Result<String> =
+    override suspend fun saveSight(sight: SightRecord): Result<String> =
         saveSightWithStatus(sight).map { it.id }
 
-    suspend fun saveSightWithStatus(sight: SightRecord): Result<SaveSightStatus> =
+    override suspend fun saveSightWithStatus(sight: SightRecord): Result<SaveSightStatus> =
         writeSightInternal(sight = sight, replaceSightId = null)
 
     // Atomically replaces an earlier sight document with its updated 2- or 3-sight rolling average.
     // Using batch(delete + create) preserves the exact mean UTC observedAtEpochMs & jitterArcMin
     // while matching existing firestore.rules strictly and working atomically offline.
-    suspend fun replaceSightWithStatus(previousSightId: String, sight: SightRecord): Result<SaveSightStatus> =
+    override suspend fun replaceSightWithStatus(previousSightId: String, sight: SightRecord): Result<SaveSightStatus> =
         writeSightInternal(sight = sight, replaceSightId = previousSightId.takeIf { it.isNotBlank() })
 
     private suspend fun writeSightInternal(sight: SightRecord, replaceSightId: String?): Result<SaveSightStatus> {
@@ -301,7 +301,7 @@ class SightRepository(
     }
 
     // Turns the checkbox on or off for whether a sight counts toward solving your fix.
-    suspend fun toggleIncludedInFix(sightId: String, includedInFix: Boolean): Result<Unit> {
+    override suspend fun toggleIncludedInFix(sightId: String, includedInFix: Boolean): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {
             val uid = requireUserId()
@@ -324,7 +324,7 @@ class SightRepository(
     }
 
     // Moves a sight into a different Fix Session folder.
-    suspend fun assignSightToFix(sightId: String, fixId: String): Result<Unit> {
+    override suspend fun assignSightToFix(sightId: String, fixId: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {
             val uid = requireUserId()
@@ -347,7 +347,7 @@ class SightRepository(
     }
 
     // Saves your typed notes on a sight.
-    suspend fun updateSightNotes(sightId: String, notes: String): Result<Unit> {
+    override suspend fun updateSightNotes(sightId: String, notes: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {
             val uid = requireUserId()
@@ -370,7 +370,7 @@ class SightRepository(
     }
 
     // Fixes a sight if you accidentally shot it under the wrong star or planet name.
-    suspend fun reassignSightBody(
+    override suspend fun reassignSightBody(
         sightId: String,
         bodyId: String,
         bodyName: String,
@@ -378,9 +378,9 @@ class SightRepository(
         observedAltDeg: Double,
         ghaDeg: Double,
         decDeg: Double,
-        azimuthDeg: Double? = null,
-        includedInFix: Boolean? = null,
-        notes: String? = null
+        azimuthDeg: Double?,
+        includedInFix: Boolean?,
+        notes: String?
     ): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {
@@ -421,7 +421,7 @@ class SightRepository(
     }
 
     // Saves body name, paper-Almanac numbers, and updated calculated Zn (leaves Ha, Ho, GPS, and UTC untouched).
-    suspend fun updateSightManualAlmanac(
+    override suspend fun updateSightManualAlmanac(
         sightId: String,
         bodyId: String,
         bodyName: String,
@@ -429,7 +429,7 @@ class SightRepository(
         ghaDeg: Double,
         decDeg: Double,
         manualAlmanac: String,
-        azimuthDeg: Double? = null
+        azimuthDeg: Double?
     ): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {
@@ -464,7 +464,7 @@ class SightRepository(
     }
 
     // Erases a single sight forever from your cloud logbook.
-    suspend fun deleteSight(sightId: String): Result<Unit> {
+    override suspend fun deleteSight(sightId: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {
             val uid = requireUserId()

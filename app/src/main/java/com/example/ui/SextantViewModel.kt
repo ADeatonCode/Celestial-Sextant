@@ -11,8 +11,10 @@ import com.example.almanac.CelestialBody
 import com.example.almanac.EphemerisData
 import com.example.almanac.ObservedLimb
 import com.example.data.FixSessionRecord
+import com.example.data.LocalOfflineSightStore
 import com.example.data.SextantPreferencesRepository
 import com.example.data.SextantSettings
+import com.example.data.SightLogStore
 import com.example.data.SightRecord
 import com.example.data.SightRepository
 import com.example.navigation.CelestialFixSolution
@@ -279,12 +281,44 @@ data class LiveSextantUiState(
 // The "brain" of the app: glues together the sensors, GPS, Almanac math,
 // phone settings, and cloud database so every screen stays automatically in sync.
 class SextantViewModel(
-    private val sightRepository: SightRepository,
+    private val sightRepository: SightLogStore,
     private val preferencesRepository: SextantPreferencesRepository,
     private val sensorEngine: SextantSensorEngine,
     private val locationTracker: PhoneLocationTracker,
-    private val currentUserId: String
+    private val currentUserId: String,
+    val isOfflineMode: Boolean = false,
+    private val offlineStore: LocalOfflineSightStore? = null,
+    private val cloudSyncRepo: SightRepository? = null
 ) : ViewModel() {
+
+    val pendingOfflineCounts: StateFlow<Pair<Int, Int>> = (
+        if (!isOfflineMode && offlineStore != null) {
+            offlineStore.pendingCountsFlow
+        } else {
+            kotlinx.coroutines.flow.flowOf(0 to 0)
+        }
+        ).stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = 0 to 0
+    )
+
+    fun syncOfflineDataToCloud() {
+        val local = offlineStore ?: return
+        val cloud = cloudSyncRepo ?: return
+        if (isOfflineMode) return
+        viewModelScope.launch {
+            val res = local.syncToCloud(cloud)
+            _statusBanner.value = when {
+                res.uploadedFixes == 0 && res.uploadedSights == 0 && res.failedSights == 0 ->
+                    "No offline data waiting to sync."
+                res.failedSights > 0 ->
+                    "Synced ${res.uploadedFixes} fix(es) & ${res.uploadedSights} sight(s); ${res.failedSights} left on device to retry."
+                else ->
+                    "Synced ${res.uploadedFixes} offline fix(es) & ${res.uploadedSights} sight(s) to Cloud."
+            }
+        }
+    }
 
     private val _utcEpochMs = MutableStateFlow(System.currentTimeMillis())
     private val _selectedBody = MutableStateFlow(AlmanacEngine.catalog.first())
@@ -1806,7 +1840,11 @@ class SextantViewModel(
                             )
                             if (saveResult.isSuccess) {
                                 val savedId = saveResult.getOrNull()?.id.orEmpty()
-                                val syncSuffix = if (saveResult.getOrNull()?.syncedToServer == false) " (queued offline)" else ""
+                                val syncSuffix = when {
+                                    isOfflineMode -> " (saved locally)"
+                                    saveResult.getOrNull()?.syncedToServer == false -> " (queued offline)"
+                                    else -> ""
+                                }
                                 if (stepIsUnidentified) {
                                     _pendingIdentifySight.value = record.copy(id = savedId)
                                     _statusBanner.value = "Unidentified A–B sight saved$syncSuffix — select the object you sighted."
@@ -1983,7 +2021,11 @@ class SextantViewModel(
                         )
                         if (saveResult.isSuccess) {
                             val savedId = saveResult.getOrNull()?.id.orEmpty()
-                            val syncSuffix = if (saveResult.getOrNull()?.syncedToServer == false) " (queued offline)" else ""
+                            val syncSuffix = when {
+                                isOfflineMode -> " (saved locally)"
+                                saveResult.getOrNull()?.syncedToServer == false -> " (queued offline)"
+                                else -> ""
+                            }
                             if (stepIsUnidentified) {
                                 _pendingIdentifySight.value = record.copy(id = savedId)
                                 _statusBanner.value = "Unidentified A–B–A sight saved$syncSuffix — select the object you sighted."
@@ -2072,7 +2114,8 @@ class SextantViewModel(
                     lastOpticalTs = lock.timestampMs
                     samples += BurstImuSample(
                         timestampNs = if (snap.latestTimestampNs > 0L) snap.latestTimestampNs else System.nanoTime(),
-                        altitudeDeg = (lock.compensatedAltDeg + _micrometerTrimDeg.value).coerceIn(-89.5, 89.5),
+                        // compensatedAltDeg already includes live micrometerTrimDeg from SextantCameraScreen.
+                        altitudeDeg = lock.compensatedAltDeg.coerceIn(-89.5, 89.5),
                         azimuthDeg = lock.compensatedAzDeg,
                         opticalRollDeg = snap.opticalRollDeg,
                         accelNormMps2 = snap.accelNormMps2,
@@ -2332,7 +2375,11 @@ class SextantViewModel(
                 val saveResult = sightRepository.saveSightWithStatus(record)
                 if (saveResult.isSuccess) {
                     val status = saveResult.getOrNull()
-                    val syncSuffix = if (status?.syncedToServer == false) " (queued offline)" else ""
+                    val syncSuffix = when {
+                        isOfflineMode -> " (saved locally)"
+                        status?.syncedToServer == false -> " (queued offline)"
+                        else -> ""
+                    }
                     if (isUnidentified) {
                         _pendingIdentifySight.value = record.copy(id = status?.id.orEmpty())
                         _statusBanner.value = "Unidentified sight saved$syncSuffix — select the object you sighted."

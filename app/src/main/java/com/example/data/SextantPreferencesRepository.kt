@@ -99,6 +99,17 @@ class SextantPreferencesRepository(context: Context) {
         }
     }
 
+    // Remembers whether the user chose Offline Local Mode (no Google login required).
+    val offlineLocalModeFlow: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[KEY_OFFLINE_LOCAL_MODE] ?: false
+    }
+
+    suspend fun setOfflineLocalMode(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_OFFLINE_LOCAL_MODE] = enabled
+        }
+    }
+
     // Updates one or more settings and keeps every number inside safe limits.
     suspend fun updateSettings(transform: (SextantSettings) -> SextantSettings) {
         dataStore.edit { prefs ->
@@ -161,6 +172,7 @@ class SextantPreferencesRepository(context: Context) {
         val KEY_NIGHT_VISION = booleanPreferencesKey("night_vision_red")
         val KEY_OPTICALLY_CALIBRATED = booleanPreferencesKey("optically_calibrated")
         val KEY_DISCLAIMER_ACCEPTED = booleanPreferencesKey("navigation_disclaimer_accepted")
+        val KEY_OFFLINE_LOCAL_MODE = booleanPreferencesKey("offline_local_mode")
         val KEY_ABA_ENABLED = booleanPreferencesKey("aba_capture_enabled")
         val KEY_ABA_FLIP_POINTS = doublePreferencesKey("aba_flip_points")
         val KEY_ABA_WINDOW_SEC = doublePreferencesKey("aba_window_sec")

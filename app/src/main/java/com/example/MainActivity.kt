@@ -81,6 +81,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.auth.AuthScreen
 import com.example.auth.signOutUser
+import com.example.data.LocalOfflineSightStore
 import com.example.data.SextantPreferencesRepository
 import com.example.data.SightRepository
 import com.example.sensors.DeviceCapabilityProbe
@@ -141,6 +142,8 @@ fun CelestialSextantAppRoot() {
     }
     val disclaimerAccepted by preferencesRepository.disclaimerAcceptedFlow
         .collectAsStateWithLifecycle(initialValue = null)
+    val offlineLocalMode by preferencesRepository.offlineLocalModeFlow
+        .collectAsStateWithLifecycle(initialValue = null)
 
     val auth = remember { Firebase.auth }
     var currentUser by remember { mutableStateOf(auth.currentUser) }
@@ -155,13 +158,28 @@ fun CelestialSextantAppRoot() {
     }
 
     val user = currentUser
-    if (user == null) {
-        // Nobody is signed in yet, so show the Google sign-in screen.
+    if (user == null && offlineLocalMode == null) {
+        // Brief local DataStore load so offline users don't see a flash of the login screen.
+        CelestialSextantTheme(nightVisionRed = false) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            )
+        }
+    } else if (user == null && offlineLocalMode != true) {
+        // Nobody is signed in and Offline Local Mode isn't active yet.
         CelestialSextantTheme(nightVisionRed = false) {
             Box(modifier = Modifier.fillMaxSize()) {
                 AuthScreen(
                     allowAutoSignIn = disclaimerAccepted == true,
-                    onAuthSuccess = { currentUser = Firebase.auth.currentUser }
+                    onAuthSuccess = {
+                        scope.launch { preferencesRepository.setOfflineLocalMode(false) }
+                        currentUser = Firebase.auth.currentUser
+                    },
+                    onContinueOffline = {
+                        scope.launch { preferencesRepository.setOfflineLocalMode(true) }
+                    }
                 )
                 if (disclaimerAccepted == false) {
                     NavigationDisclaimerOverlay(
@@ -173,12 +191,17 @@ fun CelestialSextantAppRoot() {
             }
         }
     } else {
-        // Someone is signed in! Build a fresh workspace just for their account ID.
-        val uid = user.uid
-        key(uid) {
+        // Either signed in with Google OR running persistently in Offline Local Mode.
+        val isOffline = user == null
+        val uid = user?.uid ?: LocalOfflineSightStore.OFFLINE_USER_ID
+        key(uid, isOffline) {
             AuthenticatedSextantShell(
                 currentUserId = uid,
-                userEmail = user.email,
+                userEmail = user?.email,
+                isOfflineMode = isOffline,
+                onExitOfflineToSignIn = {
+                    scope.launch { preferencesRepository.setOfflineLocalMode(false) }
+                },
                 showDisclaimer = disclaimerAccepted == false,
                 onAcceptDisclaimer = {
                     scope.launch { preferencesRepository.acceptNavigationDisclaimer() }
@@ -270,6 +293,8 @@ private fun NavigationDisclaimerOverlay(
 private fun AuthenticatedSextantShell(
     currentUserId: String,
     userEmail: String?,
+    isOfflineMode: Boolean,
+    onExitOfflineToSignIn: () -> Unit,
     showDisclaimer: Boolean,
     onAcceptDisclaimer: () -> Unit
 ) {
@@ -279,20 +304,28 @@ private fun AuthenticatedSextantShell(
 
     // Create the app's brain (ViewModel) and plug in storage, settings, motion sensors, and GPS.
     val viewModel: SextantViewModel = viewModel(
-        key = currentUserId,
+        key = "${currentUserId}_$isOfflineMode",
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                val databaseId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(databaseId)
+                val offlineStore = LocalOfflineSightStore(app)
+                val cloudRepo = if (isOfflineMode) {
+                    null
+                } else {
+                    val databaseId = app.getString(R.string.firestore_database_id)
+                    SightRepository(FirebaseFirestore.getInstance(databaseId))
+                }
                 SextantViewModel(
-                    sightRepository = SightRepository(db),
+                    sightRepository = cloudRepo ?: offlineStore,
                     preferencesRepository = SextantPreferencesRepository(app),
                     sensorEngine = SextantSensorEngine(app),
                     locationTracker = PhoneLocationTracker(app),
-                    currentUserId = currentUserId
+                    currentUserId = currentUserId,
+                    isOfflineMode = isOfflineMode,
+                    offlineStore = offlineStore,
+                    cloudSyncRepo = cloudRepo
                 )
             }
         }
@@ -321,6 +354,7 @@ private fun AuthenticatedSextantShell(
     val liveState by viewModel.liveState.collectAsStateWithLifecycle()
     val sightsState by viewModel.sightsState.collectAsStateWithLifecycle()
     val activeFixState by viewModel.activeFixState.collectAsStateWithLifecycle()
+    val pendingOfflineCounts by viewModel.pendingOfflineCounts.collectAsStateWithLifecycle()
 
     // Probe IMU & Camera2 capabilities once at startup so guardrails and Debug mode show real hardware data.
     LaunchedEffect(viewModel) {
@@ -553,6 +587,13 @@ private fun AuthenticatedSextantShell(
                                 onSyncDrFromPhoneGps = viewModel::syncDrFromPhoneGps,
                                 onOpenHelp = { showHelpScreen = true },
                                 onOpenDebugBenchmark = { showDebugScreen = true },
+                                isOfflineMode = isOfflineMode,
+                                pendingOfflineCounts = pendingOfflineCounts,
+                                onSyncOfflineToCloud = viewModel::syncOfflineDataToCloud,
+                                onExitOfflineToSignIn = {
+                                    viewModel.stopHardwareSensors()
+                                    onExitOfflineToSignIn()
+                                },
                                 onSignOut = {
                                     viewModel.stopHardwareSensors()
                                     signOutUser(
