@@ -23,7 +23,7 @@ data class SightRecord(
     val observedAtEpochMs: Long = 0L,               // Exact UTC clock time when you took the sight.
     val sextantAltDeg: Double = 0.0,                // How high the phone measured it (Ha).
     val observedAltDeg: Double = 0.0,               // True height after air and size fixes (Ho).
-    val azimuthDeg: Double = 0.0,                   // Compass direction toward the object (0–360°).
+    val azimuthDeg: Double = 0.0,                   // Calculated true azimuth toward the body (Zn, 0–360°).
     val phoneLat: Double = 0.0,                     // Phone GPS (or guess) latitude at capture time.
     val phoneLon: Double = 0.0,                     // Phone GPS (or guess) longitude at capture time.
     val phoneLocationAvailable: Boolean = false,    // True if real GPS was working when captured.
@@ -34,6 +34,17 @@ data class SightRecord(
     val includedInFix: Boolean = true,              // Checkbox: use this sight to solve the fix?
     val notes: String = "",                         // Any extra notes you typed.
     val manualAlmanac: String = "",                 // Saved paper-Almanac numbers if you edited them.
+    // Optional Lifeboat-Grade A–B–A quality & diagnostic fields (null/empty on legacy sights).
+    val captureMode: String = "",                   // "ABA", "SINGLE", or "MANUAL".
+    val confidenceTier: String = "",                // "HIGH", "MEDIUM", or "LOW".
+    val thetaADeg: Double? = null,                  // Shot A upright elevation (°).
+    val thetaBDeg: Double? = null,                  // Shot B 180°-flipped elevation (°).
+    val thetaAPrimeDeg: Double? = null,             // Shot A' return upright elevation (°).
+    val deltaFlipArcMin: Double? = null,            // (θA - θB) / 2 in arcminutes.
+    val driftAAArcMin: Double? = null,              // (θA' - θA) in arcminutes.
+    val sigmaArcMin: Double? = null,                // Combined burst standard deviation σ (arcmin).
+    val quietSamples: Int? = null,                  // Total surviving quiet burst samples.
+    val tMidEpochMs: Long? = null,                  // Interpolated midpoint UTC timestamp (ms).
     @ServerTimestamp val createdAt: Timestamp? = null, // When this sight was first saved.
     @ServerTimestamp val updatedAt: Timestamp? = null  // When this sight was last changed.
 )

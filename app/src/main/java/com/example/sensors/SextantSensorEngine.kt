@@ -10,13 +10,17 @@ import android.os.HandlerThread
 import android.os.Process
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.asin
 import kotlin.math.atan
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tan
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,8 +51,73 @@ enum class CompassAccuracy(val shortLabel: String, val needsFigureEight: Boolean
 data class BackCameraPose(
     val altitudeDeg: Double,
     val azimuthDeg: Double,
-    val rollDeg: Double
+    val rollDeg: Double,
+    // Full -180..+180° roll around the camera optical axis so 180° Shot B flips are never clamped.
+    val opticalRollDeg: Double = rollDeg
 )
+
+// Small thread-safe history of recent phone tilts so Optical Lock can match
+// each camera photo to the phone's exact angle at the moment the shutter fired.
+class PoseHistoryBuffer(private val maxSamples: Int = 96) {
+    private data class TimedPose(val timestampNs: Long, val pose: BackCameraPose)
+
+    private val lock = Any()
+    private val samples = ArrayDeque<TimedPose>(maxSamples)
+
+    fun add(timestampNs: Long, pose: BackCameraPose) {
+        synchronized(lock) {
+            if (samples.isNotEmpty() && timestampNs <= samples.last().timestampNs) return
+            if (samples.size >= maxSamples) samples.removeFirst()
+            samples.addLast(TimedPose(timestampNs, pose))
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            samples.clear()
+        }
+    }
+
+    /**
+     * Looks up (and smoothly blends between) the two nearest sensor poses around [targetTimestampNs].
+     * Returns null if the camera uses a different clock base (> 2 seconds outside our buffer).
+     */
+    fun sampleAt(targetTimestampNs: Long): BackCameraPose? {
+        synchronized(lock) {
+            if (samples.isEmpty()) return null
+            val first = samples.first()
+            val last = samples.last()
+            val maxClockGapNs = 2_000_000_000L
+            if (targetTimestampNs < first.timestampNs - maxClockGapNs ||
+                targetTimestampNs > last.timestampNs + maxClockGapNs
+            ) {
+                return null
+            }
+            if (targetTimestampNs <= first.timestampNs) return first.pose
+            if (targetTimestampNs >= last.timestampNs) return last.pose
+
+            var prev = first
+            for (i in 1 until samples.size) {
+                val curr = samples[i]
+                if (curr.timestampNs >= targetTimestampNs) {
+                    val span = (curr.timestampNs - prev.timestampNs).toDouble()
+                    if (span <= 0.0) return curr.pose
+                    val t = ((targetTimestampNs - prev.timestampNs) / span).coerceIn(0.0, 1.0)
+                    val dAz = BackCameraOrientationMath.wrapSignedDegrees(curr.pose.azimuthDeg - prev.pose.azimuthDeg)
+                    val dOptRoll = BackCameraOrientationMath.wrapSignedDegrees(curr.pose.opticalRollDeg - prev.pose.opticalRollDeg)
+                    return BackCameraPose(
+                        altitudeDeg = prev.pose.altitudeDeg + t * (curr.pose.altitudeDeg - prev.pose.altitudeDeg),
+                        azimuthDeg = BackCameraOrientationMath.normalizeAzimuth(prev.pose.azimuthDeg + t * dAz),
+                        rollDeg = prev.pose.rollDeg + t * (curr.pose.rollDeg - prev.pose.rollDeg),
+                        opticalRollDeg = BackCameraOrientationMath.wrapSignedDegrees(prev.pose.opticalRollDeg + t * dOptRoll)
+                    )
+                }
+                prev = curr
+            }
+            return last.pose
+        }
+    }
+}
 
 /**
  * Simple 3D direction math for pointing the back camera at the sky.
@@ -85,13 +154,16 @@ object BackCameraOrientationMath {
         }
         val trueAzimuthDeg = normalizeAzimuth(magAzimuthDeg + magneticDeclinationDeg)
 
-        // Check if the phone is leaning left or right (positive = tilted clockwise).
-        val rollDeg = (atan2(-rMat[6].toDouble(), rMat[7].toDouble()) * RAD_TO_DEG).coerceIn(-90.0, 90.0)
+        // Full -180..+180° roll around optical axis (0° upright, ±180° upside-down portrait for Shot B).
+        val opticalRollDeg = wrapSignedDegrees(atan2(-rMat[6].toDouble(), rMat[7].toDouble()) * RAD_TO_DEG)
+        // Clamped roll kept for legacy horizon-level warnings.
+        val rollDeg = opticalRollDeg.coerceIn(-90.0, 90.0)
 
         return BackCameraPose(
             altitudeDeg = altitudeDeg,
             azimuthDeg = trueAzimuthDeg,
-            rollDeg = rollDeg
+            rollDeg = rollDeg,
+            opticalRollDeg = opticalRollDeg
         )
     }
 
@@ -108,6 +180,38 @@ object BackCameraOrientationMath {
         val altitudeDeg = (atan2(-az, horizontalProj) * RAD_TO_DEG).coerceIn(-89.5, 89.5)
         val rollDeg = (atan2(-ax, ay) * RAD_TO_DEG).coerceIn(-90.0, 90.0)
         return altitudeDeg to rollDeg
+    }
+
+    /**
+     * Full -180..+180° optical-axis roll from gravity alone (0° upright, ±180° upside-down portrait).
+     */
+    fun extractOpticalRollFromGravity(ax: Double, ay: Double): Double =
+        wrapSignedDegrees(atan2(-ax, ay) * RAD_TO_DEG)
+
+    /**
+     * Degrees away from the nearest portrait-level axis (0° upright OR ±180° upside-down).
+     * Returns 0° when dead-level upright or inverted, and 90° when held sideways.
+     */
+    fun portraitLevelErrorDeg(opticalRollDeg: Double): Double {
+        val wrapped = wrapSignedDegrees(opticalRollDeg)
+        return min(abs(wrapped), abs(abs(wrapped) - 180.0))
+    }
+
+    /**
+     * Hysteresis check for flipping the viewfinder display & AR text right-side up
+     * when the user turns the phone upside-down (Shot B). Switches at >=120° / <=60°
+     * so holding near sideways (90°) never flickers.
+     */
+    fun updateInvertedPortraitState(
+        opticalRollDeg: Double,
+        currentlyInverted: Boolean
+    ): Boolean {
+        val absRoll = abs(wrapSignedDegrees(opticalRollDeg))
+        return when {
+            absRoll >= 120.0 -> true
+            absRoll <= 60.0 -> false
+            else -> currentlyInverted
+        }
     }
 
     /**
@@ -173,6 +277,93 @@ object BackCameraOrientationMath {
         return vFovDeg.coerceIn(20.0, 110.0)
     }
 
+    /**
+     * Exact 3D East-North-Up tangent-plane projection for placing a celestial body on the
+     * camera's pinhole viewport without flat small-angle distortion at high altitudes.
+     * Returns right/up dot products in camera frame (unrolled), forwardDot (cos of angular
+     * separation), exact great-circle angular distance, and tangent ratios when in front.
+     */
+    data class SkyTangentProjection(
+        val rightDot: Double,
+        val upDot: Double,
+        val forwardDot: Double,
+        val angularDistanceDeg: Double,
+        val xOverZ: Double,
+        val yOverZ: Double
+    ) {
+        val isInFront: Boolean get() = forwardDot > 0.05
+    }
+
+    fun projectSkyBodyToTangentPlane(
+        cameraAltDeg: Double,
+        cameraAzDeg: Double,
+        bodyAltDeg: Double,
+        bodyAzDeg: Double
+    ): SkyTangentProjection {
+        val cAlt = cameraAltDeg * (PI / 180.0)
+        val cAz = cameraAzDeg * (PI / 180.0)
+        val bAlt = bodyAltDeg * (PI / 180.0)
+        val bAz = bodyAzDeg * (PI / 180.0)
+
+        val cosCAlt = cos(cAlt)
+        val sinCAlt = sin(cAlt)
+        val cosCAz = cos(cAz)
+        val sinCAz = sin(cAz)
+
+        // Camera forward, right (East when facing North), and up basis vectors in ENU frame.
+        val fx = cosCAlt * sinCAz
+        val fy = cosCAlt * cosCAz
+        val fz = sinCAlt
+
+        val rx = cosCAz
+        val ry = -sinCAz
+        val rz = 0.0
+
+        val ux = -sinCAlt * sinCAz
+        val uy = -sinCAlt * cosCAz
+        val uz = cosCAlt
+
+        val cosBAlt = cos(bAlt)
+        val bx = cosBAlt * sin(bAz)
+        val by = cosBAlt * cos(bAz)
+        val bz = sin(bAlt)
+
+        val rightDot = bx * rx + by * ry + bz * rz
+        val upDot = bx * ux + by * uy + bz * uz
+        val forwardDot = bx * fx + by * fy + bz * fz
+
+        val angularDistanceDeg = acos(forwardDot.coerceIn(-1.0, 1.0)) * RAD_TO_DEG
+        val safeZ = if (forwardDot > 0.05) forwardDot else 0.05
+        return SkyTangentProjection(
+            rightDot = rightDot,
+            upDot = upDot,
+            forwardDot = forwardDot,
+            angularDistanceDeg = angularDistanceDeg,
+            xOverZ = rightDot / safeZ,
+            yOverZ = upDot / safeZ
+        )
+    }
+
+    /**
+     * Computes the exact angular radius (in degrees) of the drawn center aiming circle
+     * (minDim * 0.24f) so Closest hit-testing matches the rendered ring pixel-for-pixel.
+     */
+    fun computeReticleAngularRadiusDeg(
+        viewWidthPx: Float,
+        viewHeightPx: Float,
+        verticalFovDeg: Double,
+        zoomRatio: Double
+    ): Double {
+        if (viewWidthPx <= 1f || viewHeightPx <= 1f) {
+            return (verticalFovDeg.coerceIn(20.0, 110.0) * 0.18) / zoomRatio.coerceIn(1.0, 12.0)
+        }
+        val minDim = min(viewWidthPx, viewHeightPx).toDouble()
+        val reticleRadiusPx = minDim * 0.24
+        val halfVFovRad = (verticalFovDeg.coerceIn(20.0, 110.0) * 0.5) * (PI / 180.0)
+        val focalLengthPx = (viewHeightPx.toDouble() * 0.5) * zoomRatio.coerceIn(1.0, 12.0) / tan(halfVFovRad)
+        return atan(reticleRadiusPx / focalLengthPx.coerceAtLeast(1.0)) * RAD_TO_DEG
+    }
+
     // Keeps any compass angle inside 0° to 360° (no -10° or 370°).
     fun normalizeAzimuth(deg: Double): Double {
         var a = deg % 360.0
@@ -193,6 +384,8 @@ object BackCameraOrientationMath {
 data class SensorTelemetry(
     val rawAltitudeDeg: Double = 0.0,
     val fusedAltitudeDeg: Double = 0.0,
+    val fusedRollDeg: Double = 0.0,
+    val fusedAzimuthDeg: Double = 0.0,
     val trackingAltitudeDeg: Double = 0.0,
     val dampenedAltitudeDeg: Double = 0.0,
     val rollDeg: Double = 0.0,
@@ -205,10 +398,19 @@ data class SensorTelemetry(
     val effectiveTauSec: Double = 1.2,
     val compassAccuracy: CompassAccuracy = CompassAccuracy.UNKNOWN,
     val hasRotationVector: Boolean = false,
+    val hasGameRotationVector: Boolean = false,
+    val hasGravitySensor: Boolean = false,
     val hasAccelerometer: Boolean = false,
     val hasGyroscope: Boolean = false,
     val hasMagnetometer: Boolean = false,
     val dampingTauSec: Double = 1.2,
+    val magneticDeclinationDeg: Double = 0.0,
+    val opticalRollDeg: Double = 0.0,
+    // Circularly smoothed -180..+180° roll so the reticle & degree bars stay level upside-down.
+    val trackingOpticalRollDeg: Double = opticalRollDeg,
+    val accelNormMps2: Double = STANDARD_GRAVITY_MPS2,
+    val gyroNormRadPerSec: Double = 0.0,
+    val latestTimestampNs: Long = 0L,
     val rawHistory: List<Float> = emptyList(),
     val dampedHistory: List<Float> = emptyList()
 )
@@ -223,6 +425,8 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private val rotationVector: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+    private val gameRotationVector: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+    private val gravitySensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
     private val accelerometer: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private val gyroscope: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
     private val magnetometer: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
@@ -230,6 +434,8 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
     private val _telemetry = MutableStateFlow(
         SensorTelemetry(
             hasRotationVector = rotationVector != null,
+            hasGameRotationVector = gameRotationVector != null,
+            hasGravitySensor = gravitySensor != null,
             hasAccelerometer = accelerometer != null,
             hasGyroscope = gyroscope != null,
             hasMagnetometer = magnetometer != null
@@ -250,10 +456,17 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
     private val gravity = FloatArray(3)
     private val geomagnetic = FloatArray(3)
     private val rotMatrix = FloatArray(9)
+    private val gameRotMatrix = FloatArray(9)
     private var hasGravitySample = false
     private var hasMagSample = false
     private var hasRotationSample = false
+    private var hasGameRotationSample = false
     private var lastRotationVectorNs: Long = 0L
+    private var lastGameRotationNs: Long = 0L
+    private var lastGravitySensorNs: Long = 0L
+    private var gravityAltDeg: Double = 0.0
+    private var gravityRollDeg: Double = 0.0
+    private val poseHistory = PoseHistoryBuffer()
 
     private var lastGyroTimestampNs: Long = 0L
     private var lastUpdateTimestampNs: Long = 0L
@@ -263,13 +476,17 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
 
     // Latest un-smoothed readings from the sensors.
     private var latestRawAccelAltDeg: Double = 0.0
+    private var latestAccelNormMps2: Double = STANDARD_GRAVITY_MPS2
+    private var latestGyroNormRadPerSec: Double = 0.0
     private var fusedAltDeg: Double = 0.0
     private var fusedRollDeg: Double = 0.0
+    private var fusedOpticalRollDeg: Double = 0.0
     private var fusedAzimuthDeg: Double = 0.0
 
     // Fast path used to draw the sky overlay smoothly while panning.
     private var trackingAltDeg: Double = 0.0
     private var trackingRollDeg: Double = 0.0
+    private var trackingOpticalRollDeg: Double = 0.0
     private var trackingAzimuthDeg: Double = 0.0
 
     // Calm, smoothed path used when taking the actual sextant reading.
@@ -316,7 +533,17 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
             lastGyroTimestampNs = 0L
             lastUpdateTimestampNs = 0L
             lastRotationVectorNs = 0L
+            lastGameRotationNs = 0L
+            lastGravitySensorNs = 0L
             hasRotationSample = false
+            hasGameRotationSample = false
+            poseHistory.clear()
+            gameRotationVector?.let {
+                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+            }
+            gravitySensor?.let {
+                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+            }
             rotationVector?.let {
                 sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
             }
@@ -330,6 +557,26 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
                 sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
             }
         }
+    }
+
+    // Returns the phone's exact interpolated tilt at a camera frame's shutter timestamp.
+    fun samplePoseAtTimestampNs(targetTimestampNs: Long): BackCameraPose? =
+        poseHistory.sampleAt(targetTimestampNs)
+
+    // Captures a single hardware-timestamped IMU snapshot for stillness gating and benchmark tests.
+    fun currentBurstSample(): BurstImuSample {
+        val snap = _telemetry.value
+        return BurstImuSample(
+            timestampNs = if (snap.latestTimestampNs > 0L) snap.latestTimestampNs else System.nanoTime(),
+            altitudeDeg = snap.fusedAltitudeDeg,
+            azimuthDeg = snap.fusedAzimuthDeg,
+            opticalRollDeg = snap.opticalRollDeg,
+            accelNormMps2 = snap.accelNormMps2,
+            gyroNormRadPerSec = snap.gyroNormRadPerSec,
+            hasAccel = snap.hasAccelerometer,
+            hasGyro = snap.hasGyroscope,
+            fromOpticalLock = false
+        )
     }
 
     // Turns off the sensors and cleans up the background lane to save battery.
@@ -366,6 +613,8 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
     // Routes each fresh sensor chip update to its own helper below.
     override fun onSensorChanged(event: SensorEvent) {
         when (event.sensor.type) {
+            Sensor.TYPE_GAME_ROTATION_VECTOR -> handleGameRotationVector(event)
+            Sensor.TYPE_GRAVITY -> handleGravity(event)
             Sensor.TYPE_ROTATION_VECTOR -> handleRotationVector(event)
             Sensor.TYPE_ACCELEROMETER -> handleAccelerometer(event)
             Sensor.TYPE_GYROSCOPE -> handleGyroscope(event)
@@ -373,7 +622,56 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         }
     }
 
-    // Handles Android's best all-in-one tilt+compass sensor.
+    // Magnet-free gyro + accelerometer tilt (immune to nearby metal, house wiring, or cases).
+    // Uses true Earth gravity to cancel gyro drift whenever you hold steady.
+    private fun handleGameRotationVector(event: SensorEvent) {
+        SensorManager.getRotationMatrixFromVector(gameRotMatrix, event.values)
+        val pose = BackCameraOrientationMath.extractFromRotationMatrix(gameRotMatrix, 0.0)
+        hasGameRotationSample = true
+        lastGameRotationNs = event.timestamp
+
+        var alt = pose.altitudeDeg
+        var roll = pose.rollDeg
+        var optRoll = pose.opticalRollDeg
+        val freshGravity = (event.timestamp - lastGravitySensorNs) <= 250_000_000L
+        if (freshGravity) {
+            // Smoothly ramp gravity anchoring as motion slows so there's never a sudden jump.
+            val stillWeight = ((3.5 - smoothedAngularSpeedDegPerSec) / 3.0).coerceIn(0.0, 1.0)
+            val gBlend = 0.30 * stillWeight
+            if (gBlend > 0.0) {
+                alt = alt * (1.0 - gBlend) + gravityAltDeg * gBlend
+                roll = roll * (1.0 - gBlend) + gravityRollDeg * gBlend
+                val dOpt = BackCameraOrientationMath.wrapSignedDegrees(gravityOpticalRollDeg - optRoll)
+                optRoll = BackCameraOrientationMath.wrapSignedDegrees(optRoll + dOpt * gBlend)
+            }
+        }
+        fusedAltDeg = alt
+        fusedRollDeg = roll
+        fusedOpticalRollDeg = optRoll
+
+        if (!hasGravitySample) {
+            latestRawAccelAltDeg = alt
+        }
+
+        stepFiltersAndEmit(event.timestamp)
+    }
+
+    private var gravityOpticalRollDeg: Double = 0.0
+
+    // Clean fused Earth gravity vector for anchoring altitude and roll when steady.
+    private fun handleGravity(event: SensorEvent) {
+        val gx = event.values[0].toDouble()
+        val gy = event.values[1].toDouble()
+        val gz = event.values[2].toDouble()
+        val (gAlt, gRoll) = BackCameraOrientationMath.extractPitchAndRollFromGravity(gx, gy, gz)
+        gravityAltDeg = gAlt
+        gravityRollDeg = gRoll
+        gravityOpticalRollDeg = BackCameraOrientationMath.extractOpticalRollFromGravity(gx, gy)
+        lastGravitySensorNs = event.timestamp
+    }
+
+    // Handles Android's 9-axis sensor: always drives compass heading (azimuth),
+    // and only drives altitude/roll if the magnet-free game rotation vector is unavailable.
     private fun handleRotationVector(event: SensorEvent) {
         SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
         val pose = BackCameraOrientationMath.extractFromRotationMatrix(rotMatrix, magneticDeclinationDeg)
@@ -384,16 +682,18 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
             compassAccuracy = CompassAccuracy.fromSensorStatus(event.accuracy)
         }
 
-        // If the phone doesn't have a separate gravity sensor, use this for the raw graph line.
-        if (!hasGravitySample) {
-            latestRawAccelAltDeg = pose.altitudeDeg
-        }
-
-        fusedAltDeg = pose.altitudeDeg
-        fusedRollDeg = pose.rollDeg
         fusedAzimuthDeg = pose.azimuthDeg
 
-        stepFiltersAndEmit(event.timestamp)
+        val gameRotActive = hasGameRotationSample && (event.timestamp - lastGameRotationNs) <= 250_000_000L
+        if (!gameRotActive) {
+            if (!hasGravitySample) {
+                latestRawAccelAltDeg = pose.altitudeDeg
+            }
+            fusedAltDeg = pose.altitudeDeg
+            fusedRollDeg = pose.rollDeg
+            fusedOpticalRollDeg = pose.opticalRollDeg
+            stepFiltersAndEmit(event.timestamp)
+        }
     }
 
     // Measures how fast the phone is spinning so our smart smoothing knows if you are panning.
@@ -402,7 +702,9 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         val wy = event.values[1].toDouble()
         val wz = event.values[2].toDouble()
 
-        val speedDegPerSec = sqrt(wx * wx + wy * wy + wz * wz) * RAD_TO_DEG
+        val gyroNorm = sqrt(wx * wx + wy * wy + wz * wz)
+        latestGyroNormRadPerSec = gyroNorm
+        val speedDegPerSec = gyroNorm * RAD_TO_DEG
         // React fast when you start moving, and calm down gradually when you stop.
         val speedAlpha = if (speedDegPerSec > smoothedAngularSpeedDegPerSec) 0.35 else 0.12
         smoothedAngularSpeedDegPerSec += speedAlpha * (speedDegPerSec - smoothedAngularSpeedDegPerSec)
@@ -415,13 +717,16 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         lastGyroTimestampNs = event.timestamp
         if (dt <= 0.0 || dt > 0.5) return
 
-        // Backup: only add up gyro spin directly if the main rotation sensor is missing or quiet.
-        val usingFallbackFusion = !hasRotationSample || (event.timestamp - lastRotationVectorNs) > 250_000_000L
+        // Backup: only add up gyro spin directly if both rotation sensors are missing or quiet.
+        val gameRotActive = hasGameRotationSample && (event.timestamp - lastGameRotationNs) <= 250_000_000L
+        val rotActive = hasRotationSample && (event.timestamp - lastRotationVectorNs) <= 250_000_000L
+        val usingFallbackFusion = !gameRotActive && !rotActive
         if (usingFallbackFusion && filterInitialized) {
             val pitchRateDegPerSec = wx * RAD_TO_DEG
             val rollRateDegPerSec = -wz * RAD_TO_DEG
             fusedAltDeg = (fusedAltDeg + pitchRateDegPerSec * dt).coerceIn(-89.5, 89.5)
             fusedRollDeg = (fusedRollDeg + rollRateDegPerSec * dt).coerceIn(-90.0, 90.0)
+            fusedOpticalRollDeg = BackCameraOrientationMath.wrapSignedDegrees(fusedOpticalRollDeg + rollRateDegPerSec * dt)
         }
     }
 
@@ -444,14 +749,17 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         gravity[0] = event.values[0]
         gravity[1] = event.values[1]
         gravity[2] = event.values[2]
+        latestAccelNormMps2 = sqrt(ax * ax + ay * ay + az * az)
         hasGravitySample = true
 
         val (rawAltDeg, rawRollDeg) = BackCameraOrientationMath.extractPitchAndRollFromGravity(ax, ay, az)
+        val rawOptRollDeg = BackCameraOrientationMath.extractOpticalRollFromGravity(ax, ay)
         latestRawAccelAltDeg = rawAltDeg
 
-        // Let the main rotation sensor stay in charge when it's sending fresh updates.
+        // Let the magnet-free game rotation or rotation vector stay in charge when fresh.
+        val gameRotActive = hasGameRotationSample && (event.timestamp - lastGameRotationNs) <= 250_000_000L
         val rotationVectorActive = hasRotationSample && (event.timestamp - lastRotationVectorNs) <= 250_000_000L
-        if (rotationVectorActive) return
+        if (gameRotActive || rotationVectorActive) return
 
         // Backup blending when the phone lacks a built-in rotation sensor.
         val dt = if (lastUpdateTimestampNs == 0L) {
@@ -469,6 +777,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         if (!filterInitialized) {
             fusedAltDeg = rawAltDeg
             fusedRollDeg = rawRollDeg
+            fusedOpticalRollDeg = rawOptRollDeg
         } else {
             val gyroTrust = if (gyroscope != null) {
                 // Blend mostly gyro for smoothness, with gravity gently pulling it back to true level.
@@ -478,6 +787,8 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
             }
             fusedAltDeg = gyroTrust * fusedAltDeg + (1.0 - gyroTrust) * rawAltDeg
             fusedRollDeg = gyroTrust * fusedRollDeg + (1.0 - gyroTrust) * rawRollDeg
+            val dOpt = BackCameraOrientationMath.wrapSignedDegrees(rawOptRollDeg - fusedOpticalRollDeg)
+            fusedOpticalRollDeg = BackCameraOrientationMath.wrapSignedDegrees(fusedOpticalRollDeg + (1.0 - gyroTrust) * dOpt)
         }
 
         if (hasMagSample && SensorManager.getRotationMatrix(rotMatrix, null, gravity, geomagnetic)) {
@@ -501,6 +812,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         if (!filterInitialized) {
             trackingAltDeg = fusedAltDeg
             trackingRollDeg = fusedRollDeg
+            trackingOpticalRollDeg = fusedOpticalRollDeg
             dampedAltDeg = fusedAltDeg
             filterInitialized = true
         }
@@ -509,6 +821,17 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
             dampedAzimuthDeg = fusedAzimuthDeg
             azInitialized = true
         }
+
+        // Save exact timestamped pose before emitting so camera frames match shutter time.
+        poseHistory.add(
+            timestampNs = timestampNs,
+            pose = BackCameraPose(
+                altitudeDeg = fusedAltDeg,
+                azimuthDeg = fusedAzimuthDeg,
+                rollDeg = fusedRollDeg,
+                opticalRollDeg = fusedOpticalRollDeg
+            )
+        )
 
         // Measure how far apart the live angle and the smoothed angle are.
         val altErrorDeg = fusedAltDeg - dampedAltDeg
@@ -526,6 +849,8 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         val trackAlpha = dt / (trackTau + dt)
         trackingAltDeg += trackAlpha * (fusedAltDeg - trackingAltDeg)
         trackingRollDeg += trackAlpha * (fusedRollDeg - trackingRollDeg)
+        val dTrackOptRoll = BackCameraOrientationMath.wrapSignedDegrees(fusedOpticalRollDeg - trackingOpticalRollDeg)
+        trackingOpticalRollDeg = BackCameraOrientationMath.wrapSignedDegrees(trackingOpticalRollDeg + trackAlpha * dTrackOptRoll)
         if (azInitialized) {
             val dTrackAz = BackCameraOrientationMath.wrapSignedDegrees(fusedAzimuthDeg - trackingAzimuthDeg)
             trackingAzimuthDeg = BackCameraOrientationMath.normalizeAzimuth(trackingAzimuthDeg + trackAlpha * dTrackAz)
@@ -554,22 +879,32 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
             _telemetry.value = SensorTelemetry(
                 rawAltitudeDeg = latestRawAccelAltDeg,
                 fusedAltitudeDeg = fusedAltDeg,
+                fusedRollDeg = fusedRollDeg,
+                fusedAzimuthDeg = fusedAzimuthDeg,
                 trackingAltitudeDeg = trackingAltDeg,
                 dampenedAltitudeDeg = dampedAltDeg,
                 rollDeg = trackingRollDeg,
                 trackingAzimuthDeg = trackingAzimuthDeg,
                 azimuthDeg = dampedAzimuthDeg,
                 jitterArcMin = jitterArcMin,
-                isStable = !isSlewing && jitterArcMin < 4.5 && abs(trackingRollDeg) < 8.0,
+                isStable = !isSlewing && jitterArcMin < 4.5 && BackCameraOrientationMath.portraitLevelErrorDeg(trackingOpticalRollDeg) < 8.0,
                 isSlewing = isSlewing,
                 angularSpeedDegPerSec = smoothedAngularSpeedDegPerSec,
                 effectiveTauSec = effectiveTau,
                 compassAccuracy = compassAccuracy,
                 hasRotationVector = rotationVector != null,
+                hasGameRotationVector = gameRotationVector != null,
+                hasGravitySensor = gravitySensor != null,
                 hasAccelerometer = accelerometer != null,
                 hasGyroscope = gyroscope != null,
                 hasMagnetometer = magnetometer != null,
                 dampingTauSec = dampingTauSec,
+                magneticDeclinationDeg = magneticDeclinationDeg,
+                opticalRollDeg = fusedOpticalRollDeg,
+                trackingOpticalRollDeg = trackingOpticalRollDeg,
+                accelNormMps2 = latestAccelNormMps2,
+                gyroNormRadPerSec = latestGyroNormRadPerSec,
+                latestTimestampNs = timestampNs,
                 rawHistory = rawWave.toList(),
                 dampedHistory = dampedWave.toList()
             )

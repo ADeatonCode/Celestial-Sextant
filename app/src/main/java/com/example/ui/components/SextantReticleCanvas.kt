@@ -13,6 +13,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
@@ -32,13 +33,15 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tan
 
 /**
  * Draws the see-through aiming lines right on top of the live camera picture:
  * - Level horizon line and degree ladder that tilt with the phone.
  * - Floating labels for stars, planets, Sun, and Moon in their real sky spots.
  * - Off-screen arrows telling you which way to turn to find your selected star.
- * - A green lock-on corner box when Optical Lock is following a bright star dot.
+ * - A center aiming circle when unlocked, plus a circumscribed square around it
+ *   when Optical Lock is locked so nothing blocks your view of the star or planet.
  */
 @Composable
 fun SextantReticleCanvas(
@@ -53,13 +56,17 @@ fun SextantReticleCanvas(
     zoomRatio: Float,
     cameraVerticalFovDeg: Double = 54.0,
     opticalLock: OpticalLockState = OpticalLockState(),
+    opticalRollDeg: Double = 0.0,
+    abaTargetRollDeg: Double? = null,
+    abaRollAligned: Boolean = false,
+    invertLabels: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val primaryColor = MaterialTheme.colorScheme.primary
     val stableColor = MaterialTheme.colorScheme.secondary
     val ringColor = if (isStable) stableColor else primaryColor
     val dangerColor = MaterialTheme.colorScheme.error
-    val labelBgColor = MaterialTheme.colorScheme.background.copy(alpha = 0.78f)
+    val labelBgColor = MaterialTheme.colorScheme.background.copy(alpha = 0.50f)
     val labelTextColor = MaterialTheme.colorScheme.onBackground
     val textMeasurer = rememberTextMeasurer()
 
@@ -69,10 +76,12 @@ fun SextantReticleCanvas(
         val minDim = minOf(size.width, size.height)
         val reticleRadius = minDim * 0.24f
 
-        // Figure out how many screen pixels equal 1 degree of sky (updates when you pinch-zoom).
+        // Exact pinhole focal length in pixels so wide lenses and zoom match the real camera image.
         val effectiveZoom = zoomRatio.coerceIn(1f, 12f)
         val vFovDeg = cameraVerticalFovDeg.toFloat().coerceIn(20f, 110f)
-        val pxPerDeg = (size.height / vFovDeg) * effectiveZoom
+        val halfVFovRad = (vFovDeg * 0.5) * (PI / 180.0)
+        val focalLengthPx = (size.height * 0.5) * effectiveZoom / tan(halfVFovRad)
+        val pxPerDeg = (focalLengthPx * (PI / 180.0)).toFloat()
 
         // Subtle vignette framing brackets
         val bracketLen = minDim * 0.06f
@@ -133,7 +142,7 @@ fun SextantReticleCanvas(
 
             // Roll level indicator ring
             val rollArcRadius = reticleRadius * 1.18f
-            val rollAlert = abs(rollDeg) > 8.0
+            val rollAlert = com.example.sensors.BackCameraOrientationMath.portraitLevelErrorDeg(rollDeg) > 8.0
             drawCircle(
                 color = (if (rollAlert) dangerColor else ringColor).copy(alpha = 0.22f),
                 radius = rollArcRadius,
@@ -156,32 +165,90 @@ fun SextantReticleCanvas(
             )
         }
 
-        // Draw floating sky labels for visible stars, planets, Sun, and Moon.
+        // Subtle compass cardinal ticks (every 45°) projected along the real 0° horizon so azimuth alignment is unmistakable.
+        if (showSkyOverlay) {
+            val rollRadCompass = (-rollDeg) * (PI / 180.0)
+            val cosRC = cos(rollRadCompass)
+            val sinRC = sin(rollRadCompass)
+            val cardinals = listOf(
+                0.0 to "N",
+                45.0 to "NE",
+                90.0 to "E",
+                135.0 to "SE",
+                180.0 to "S",
+                225.0 to "SW",
+                270.0 to "W",
+                315.0 to "NW"
+            )
+            for ((azMark, label) in cardinals) {
+                val proj = com.example.sensors.BackCameraOrientationMath.projectSkyBodyToTangentPlane(
+                    cameraAltDeg = dampenedAltDeg,
+                    cameraAzDeg = azimuthDeg,
+                    bodyAltDeg = 0.0,
+                    bodyAzDeg = azMark
+                )
+                if (!proj.isInFront) continue
+                val rdx = (focalLengthPx * proj.xOverZ).toFloat()
+                val rdy = (-focalLengthPx * proj.yOverZ).toFloat()
+                val sx = cx + (rdx * cosRC - rdy * sinRC).toFloat()
+                val sy = cy + (rdx * sinRC + rdy * cosRC).toFloat()
+                if (sx !in 20f..(size.width - 20f) || sy !in 90f..(size.height - 20f)) continue
+                val tickH = 7.dp.toPx()
+                val txEnd = sx + (-sinRC * tickH).toFloat()
+                val tyEnd = sy + (cosRC * tickH).toFloat()
+                drawLine(
+                    color = stableColor.copy(alpha = 0.65f),
+                    start = Offset(sx, sy),
+                    end = Offset(txEnd, tyEnd),
+                    strokeWidth = 1.6.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                val cardLayout = textMeasurer.measure(
+                    text = label,
+                    style = TextStyle(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = stableColor.copy(alpha = 0.85f)
+                    )
+                )
+                val lx = sx - cardLayout.size.width / 2f
+                val ly = sy + 9.dp.toPx()
+                if (invertLabels) {
+                    rotate(degrees = 180f, pivot = Offset(lx + cardLayout.size.width / 2f, ly + cardLayout.size.height / 2f)) {
+                        drawText(cardLayout, topLeft = Offset(lx, ly))
+                    }
+                } else {
+                    drawText(cardLayout, topLeft = Offset(lx, ly))
+                }
+            }
+        }
+
+        // Draw floating sky labels for visible stars, planets, Sun, and Moon using exact 3D spherical projection.
         if (showSkyOverlay) {
             val rollRad = (-rollDeg) * (PI / 180.0)
             val cosR = cos(rollRad)
             val sinR = sin(rollRad)
-            val cosAlt = cos(dampenedAltDeg.coerceIn(-80.0, 80.0) * (PI / 180.0)).coerceAtLeast(0.18)
 
             for (body in skyBodies) {
-                val dAz = wrapSignedDeg(body.znDeg - azimuthDeg)
-                val dAlt = body.apparentAltDeg - dampenedAltDeg
+                val proj = com.example.sensors.BackCameraOrientationMath.projectSkyBodyToTangentPlane(
+                    cameraAltDeg = dampenedAltDeg,
+                    cameraAzDeg = azimuthDeg,
+                    bodyAltDeg = body.apparentAltDeg,
+                    bodyAzDeg = body.znDeg
+                )
 
-                // Angular offset in camera tangent plane (corrected for cos(alt) convergence near zenith)
-                val horizDeg = dAz * cosAlt
-                val vertDeg = dAlt
-
-                // Unrotated screen displacement from center crosshair
-                val rawDx = (horizDeg * pxPerDeg).toFloat()
-                val rawDy = (-vertDeg * pxPerDeg).toFloat()
+                // Exact pinhole screen displacement from center crosshair (when in front of the lens).
+                val rawDx = (focalLengthPx * proj.xOverZ.coerceIn(-4.0, 4.0)).toFloat()
+                val rawDy = (-focalLengthPx * proj.yOverZ.coerceIn(-4.0, 4.0)).toFloat()
 
                 // Apply horizon roll rotation around optical center so stars stay locked to real sky
                 val screenX = cx + (rawDx * cosR - rawDy * sinR).toFloat()
                 val screenY = cy + (rawDx * sinR + rawDy * cosR).toFloat()
 
-                val inFrame = screenX in 24f..(size.width - 24f) &&
-                    screenY in 90f..(size.height - 24f) &&
-                    abs(dAz) < 85.0
+                val inFrame = proj.isInFront &&
+                    screenX in 24f..(size.width - 24f) &&
+                    screenY in 90f..(size.height - 24f)
 
                 val bodyColor = if (body.isSelectedTarget) primaryColor else stableColor
 
@@ -268,43 +335,129 @@ fun SextantReticleCanvas(
                     val pillW = textResult.size.width + padH * 2
                     val pillH = textResult.size.height + padV * 2
                     val labelOffsetPx = if (hideDrawnBodies) {
-                        if (body.isDisk) symbolRadiusPx + 8.dp.toPx() else 12.dp.toPx()
+                        if (body.isDisk) symbolRadiusPx + 10.dp.toPx() else 14.dp.toPx()
                     } else {
-                        symbolRadiusPx + 8.dp.toPx()
+                        symbolRadiusPx + 10.dp.toPx()
                     }
-                    val labelX = (screenX + labelOffsetPx)
-                        .coerceIn(10f, (size.width - pillW - 10f).coerceAtLeast(10f))
-                    val labelY = (screenY - pillH / 2f)
-                        .coerceIn(76f, (size.height - pillH - 10f).coerceAtLeast(76f))
+                    val distFromCenter = sqrt((screenX - cx) * (screenX - cx) + (screenY - cy) * (screenY - cy))
+                    val insideAimCircle = distFromCenter < reticleRadius * 0.92f
+                    val lockTagVisible = opticalLock.enabled && opticalLock.isLocked
+                    val dockedLabelX: Float
+                    val dockedLabelY: Float
+                    val drewOutsideCircle: Boolean
+                    if (insideAimCircle && body.isSelectedTarget) {
+                        // Never block the crosshair or the real star inside the aiming ring.
+                        dockedLabelX = (cx - pillW / 2f)
+                            .coerceIn(10f, (size.width - pillW - 10f).coerceAtLeast(10f))
+                        val aboveY = cy - reticleRadius - pillH - 12.dp.toPx()
+                        dockedLabelY = if (aboveY >= 76f) {
+                            aboveY
+                        } else {
+                            val belowOffset = if (lockTagVisible) 32.dp.toPx() else 12.dp.toPx()
+                            (cy + reticleRadius + belowOffset)
+                                .coerceIn(76f, (size.height - pillH - 10f).coerceAtLeast(76f))
+                        }
+                        drewOutsideCircle = true
+                    } else if (insideAimCircle) {
+                        // Push non-selected labels cleanly outside the circle on the closer side.
+                        val pushRight = screenX >= cx
+                        val candidateX = if (pushRight) {
+                            cx + reticleRadius + 8.dp.toPx()
+                        } else {
+                            cx - reticleRadius - 8.dp.toPx() - pillW
+                        }
+                        dockedLabelX = if (pushRight && candidateX + pillW > size.width - 10f) {
+                            (cx - reticleRadius - 8.dp.toPx() - pillW)
+                                .coerceIn(10f, (size.width - pillW - 10f).coerceAtLeast(10f))
+                        } else if (!pushRight && candidateX < 10f) {
+                            (cx + reticleRadius + 8.dp.toPx())
+                                .coerceIn(10f, (size.width - pillW - 10f).coerceAtLeast(10f))
+                        } else {
+                            candidateX
+                        }
+                        dockedLabelY = (screenY - pillH / 2f)
+                            .coerceIn(76f, (size.height - pillH - 10f).coerceAtLeast(76f))
+                        drewOutsideCircle = true
+                    } else {
+                        // Flip to the left of the star near the right edge so the pill never clamps back over it.
+                        val fitsRight = screenX + labelOffsetPx + pillW <= size.width - 10f
+                        val fitsLeft = screenX - labelOffsetPx - pillW >= 10f
+                        val rawX = when {
+                            fitsRight -> screenX + labelOffsetPx
+                            fitsLeft -> screenX - labelOffsetPx - pillW
+                            else -> screenX - pillW / 2f
+                        }
+                        dockedLabelX = rawX.coerceIn(10f, (size.width - pillW - 10f).coerceAtLeast(10f))
+                        dockedLabelY = if (!fitsRight && !fitsLeft) {
+                            (screenY - labelOffsetPx - pillH)
+                                .coerceIn(76f, (size.height - pillH - 10f).coerceAtLeast(76f))
+                        } else {
+                            (screenY - pillH / 2f)
+                                .coerceIn(76f, (size.height - pillH - 10f).coerceAtLeast(76f))
+                        }
+                        drewOutsideCircle = false
+                    }
 
-                    drawRoundRect(
-                        color = labelBgColor,
-                        topLeft = Offset(labelX, labelY),
-                        size = Size(pillW, pillH),
-                        cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
-                    )
-                    drawRoundRect(
-                        color = bodyColor.copy(alpha = if (body.isSelectedTarget) 0.85f else 0.45f),
-                        topLeft = Offset(labelX, labelY),
-                        size = Size(pillW, pillH),
-                        cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
-                        style = Stroke(width = 1.dp.toPx())
-                    )
-                    drawText(
-                        textLayoutResult = textResult,
-                        topLeft = Offset(labelX + padH, labelY + padV)
-                    )
+                    // Draw a faint dashed leader line when a label was moved outside the aiming circle before calibration.
+                    if (drewOutsideCircle && !hideDrawnBodies) {
+                        val anchorX = if (dockedLabelX + pillW < screenX) dockedLabelX + pillW
+                        else if (dockedLabelX > screenX) dockedLabelX
+                        else dockedLabelX + pillW / 2f
+                        val anchorY = if (dockedLabelY + pillH < screenY) dockedLabelY + pillH
+                        else if (dockedLabelY > screenY) dockedLabelY
+                        else dockedLabelY + pillH / 2f
+                        drawLine(
+                            color = bodyColor.copy(alpha = 0.35f),
+                            start = Offset(screenX, screenY),
+                            end = Offset(anchorX, anchorY),
+                            strokeWidth = 1.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f))
+                        )
+                    }
+
+                    val labelDrawBlock: androidx.compose.ui.graphics.drawscope.DrawScope.() -> Unit = {
+                        drawRoundRect(
+                            color = labelBgColor,
+                            topLeft = Offset(dockedLabelX, dockedLabelY),
+                            size = Size(pillW, pillH),
+                            cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
+                        )
+                        drawRoundRect(
+                            color = bodyColor.copy(alpha = if (body.isSelectedTarget) 0.78f else 0.42f),
+                            topLeft = Offset(dockedLabelX, dockedLabelY),
+                            size = Size(pillW, pillH),
+                            cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
+                            style = Stroke(width = 1.dp.toPx())
+                        )
+                        drawText(
+                            textLayoutResult = textResult,
+                            topLeft = Offset(dockedLabelX + padH, dockedLabelY + padV)
+                        )
+                    }
+                    if (invertLabels) {
+                        rotate(
+                            degrees = 180f,
+                            pivot = Offset(dockedLabelX + pillW / 2f, dockedLabelY + pillH / 2f)
+                        ) {
+                            labelDrawBlock()
+                        }
+                    } else {
+                        labelDrawBlock()
+                    }
                 } else if (body.isSelectedTarget) {
-                    // Target star is outside the camera view: draw an arrow showing which way to turn.
+                    // Target star is outside the camera view: draw an arrow showing the shortest turn direction.
+                    // Use unrolled unit-sphere (rightDot, -upDot) so bodies behind the camera still point accurately.
+                    val dirX = proj.rightDot
+                    val dirY = -proj.upDot
                     val angleRad = atan2(
-                        (rawDx * sinR + rawDy * cosR),
-                        (rawDx * cosR - rawDy * sinR)
+                        dirX * sinR + dirY * cosR,
+                        dirX * cosR - dirY * sinR
                     )
                     val edgeRadius = minDim * 0.37f
                     val arrowX = (cx + cos(angleRad).toFloat() * edgeRadius).coerceIn(36f, size.width - 36f)
                     val arrowY = (cy + sin(angleRad).toFloat() * edgeRadius).coerceIn(105f, size.height - 46f)
 
-                    val angularSep = sqrt(horizDeg * horizDeg + vertDeg * vertDeg)
+                    val angularSep = proj.angularDistanceDeg
                     val guideText = "${body.displayName} ${String.format(Locale.US, "%.0f°", angularSep)}"
                     val guideLayout = textMeasurer.measure(
                         text = guideText,
@@ -334,50 +487,102 @@ fun SextantReticleCanvas(
                     val lx = (arrowX - pillW / 2f).coerceIn(10f, (size.width - pillW - 10f).coerceAtLeast(10f))
                     val ly = (arrowY + 12.dp.toPx()).coerceIn(90f, (size.height - pillH - 10f).coerceAtLeast(90f))
 
-                    drawRoundRect(
-                        color = labelBgColor,
-                        topLeft = Offset(lx, ly),
-                        size = Size(pillW, pillH),
-                        cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
-                    )
-                    drawRoundRect(
-                        color = primaryColor.copy(alpha = 0.8f),
-                        topLeft = Offset(lx, ly),
-                        size = Size(pillW, pillH),
-                        cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
-                        style = Stroke(width = 1.dp.toPx())
-                    )
-                    drawText(
-                        textLayoutResult = guideLayout,
-                        topLeft = Offset(lx + padH, ly + padV)
-                    )
+                    val guideDrawBlock: androidx.compose.ui.graphics.drawscope.DrawScope.() -> Unit = {
+                        drawRoundRect(
+                            color = labelBgColor,
+                            topLeft = Offset(lx, ly),
+                            size = Size(pillW, pillH),
+                            cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
+                        )
+                        drawRoundRect(
+                            color = primaryColor.copy(alpha = 0.8f),
+                            topLeft = Offset(lx, ly),
+                            size = Size(pillW, pillH),
+                            cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
+                            style = Stroke(width = 1.dp.toPx())
+                        )
+                        drawText(
+                            textLayoutResult = guideLayout,
+                            topLeft = Offset(lx + padH, ly + padV)
+                        )
+                    }
+                    if (invertLabels) {
+                        rotate(
+                            degrees = 180f,
+                            pivot = Offset(lx + pillW / 2f, ly + pillH / 2f)
+                        ) {
+                            guideDrawBlock()
+                        }
+                    } else {
+                        guideDrawBlock()
+                    }
                 }
             }
         }
 
-        // Fixed center aiming circle (stays locked to the middle of the camera lens).
+        // Fixed center aiming circle (always shown). When Optical Lock is locked on,
+        // draw a crisp square circumscribed right around the circle so lock status is unmistakable.
+        val opticalLocked = opticalLock.enabled && opticalLock.isLocked
+        val lockColor = when {
+            opticalLocked && opticalLock.frameRejectedFastMotion -> dangerColor
+            opticalLocked -> stableColor
+            else -> ringColor
+        }
         drawCircle(
-            color = ringColor.copy(alpha = 0.9f),
+            color = (if (opticalLocked) lockColor else ringColor).copy(alpha = 0.88f),
             radius = reticleRadius,
             center = Offset(cx, cy),
-            style = Stroke(width = if (isStable) 2.2.dp.toPx() else 1.5.dp.toPx())
+            style = Stroke(width = if (isStable && !opticalLocked) 2.2.dp.toPx() else 1.5.dp.toPx())
         )
-
-        // Filling progress ring while taking a steady multi-sample sight.
-        if (burstProgress > 0f) {
-            drawArc(
-                color = stableColor,
-                startAngle = -90f,
-                sweepAngle = 360f * burstProgress.coerceIn(0f, 1f),
-                useCenter = false,
-                topLeft = Offset(cx - reticleRadius * 1.09f, cy - reticleRadius * 1.09f),
-                size = Size(reticleRadius * 2.18f, reticleRadius * 2.18f),
-                style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round)
+        if (opticalLocked) {
+            drawRoundRect(
+                color = lockColor.copy(alpha = 0.95f),
+                topLeft = Offset(cx - reticleRadius, cy - reticleRadius),
+                size = Size(reticleRadius * 2f, reticleRadius * 2f),
+                cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+                style = Stroke(width = 2.2.dp.toPx())
             )
         }
 
+        // Filling progress border while taking a steady multi-sample sight.
+        if (burstProgress > 0f) {
+            if (opticalLocked) {
+                val outerHalf = reticleRadius * 1.07f
+                val outerPath = Path().apply {
+                    addRoundRect(
+                        androidx.compose.ui.geometry.RoundRect(
+                            left = cx - outerHalf,
+                            top = cy - outerHalf,
+                            right = cx + outerHalf,
+                            bottom = cy + outerHalf,
+                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                        )
+                    )
+                }
+                val pathMeasure = PathMeasure()
+                pathMeasure.setPath(outerPath, forceClosed = true)
+                val progressPath = Path()
+                pathMeasure.getSegment(0f, pathMeasure.length * burstProgress.coerceIn(0f, 1f), progressPath, startWithMoveTo = true)
+                drawPath(
+                    path = progressPath,
+                    color = stableColor,
+                    style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round)
+                )
+            } else {
+                drawArc(
+                    color = stableColor,
+                    startAngle = -90f,
+                    sweepAngle = 360f * burstProgress.coerceIn(0f, 1f),
+                    useCenter = false,
+                    topLeft = Offset(cx - reticleRadius * 1.09f, cy - reticleRadius * 1.09f),
+                    size = Size(reticleRadius * 2.18f, reticleRadius * 2.18f),
+                    style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round)
+                )
+            }
+        }
+
         // Super-thin see-through crosshair lines so tiny faint stars don't get hidden.
-        val hairlineColor = ringColor.copy(alpha = 0.26f)
+        val hairlineColor = ringColor.copy(alpha = 0.24f)
         drawLine(
             color = hairlineColor,
             start = Offset(0f, cy),
@@ -391,34 +596,70 @@ fun SextantReticleCanvas(
             strokeWidth = 1f
         )
 
-        // Draw the Optical Lock tracking box around the bright dot we locked onto.
+        // Tight inner 5% center reticle (diameter = 5% of frame min dimension) to minimize radial lens distortion.
+        val innerFivePctRadius = (minDim * 0.025f).coerceAtLeast(8.dp.toPx())
+        val innerReticleColor = if (abaTargetRollDeg != null && abaRollAligned) stableColor else primaryColor
+        drawCircle(
+            color = innerReticleColor.copy(alpha = 0.92f),
+            radius = innerFivePctRadius,
+            center = Offset(cx, cy),
+            style = Stroke(width = 1.4.dp.toPx())
+        )
+        val innerTick = 4.dp.toPx()
+        drawLine(innerReticleColor, Offset(cx - innerFivePctRadius - innerTick, cy), Offset(cx - innerFivePctRadius * 0.45f, cy), 1.4.dp.toPx())
+        drawLine(innerReticleColor, Offset(cx + innerFivePctRadius * 0.45f, cy), Offset(cx + innerFivePctRadius + innerTick, cy), 1.4.dp.toPx())
+        drawLine(innerReticleColor, Offset(cx, cy - innerFivePctRadius - innerTick), Offset(cx, cy - innerFivePctRadius * 0.45f), 1.4.dp.toPx())
+        drawLine(innerReticleColor, Offset(cx, cy + innerFivePctRadius * 0.45f), Offset(cx, cy + innerFivePctRadius + innerTick), 1.4.dp.toPx())
+
+        // Guided A–B–A optical-axis roll cue (top = 0° upright, bottom = 180° flipped).
+        if (abaTargetRollDeg != null) {
+            val cueRadius = reticleRadius * 1.28f
+            val cueColor = if (abaRollAligned) stableColor else primaryColor
+            val targetAngleRad = ((abaTargetRollDeg - 90.0) * (PI / 180.0))
+            val liveAngleRad = ((opticalRollDeg - 90.0) * (PI / 180.0))
+            val tx = cx + (cos(targetAngleRad) * cueRadius).toFloat()
+            val ty = cy + (sin(targetAngleRad) * cueRadius).toFloat()
+            val lx = cx + (cos(liveAngleRad) * cueRadius).toFloat()
+            val ly = cy + (sin(liveAngleRad) * cueRadius).toFloat()
+
+            // Outer faint guide circle for the 180° flip around the optical axis.
+            drawCircle(
+                color = cueColor.copy(alpha = 0.25f),
+                radius = cueRadius,
+                center = Offset(cx, cy),
+                style = Stroke(width = 1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f)))
+            )
+            // Target gate notch (hollow ring).
+            drawCircle(
+                color = cueColor.copy(alpha = 0.9f),
+                radius = 7.dp.toPx(),
+                center = Offset(tx, ty),
+                style = Stroke(width = 2.dp.toPx())
+            )
+            // Live roll pointer dot (turns solid green/teal inside target gate).
+            drawCircle(
+                color = cueColor,
+                radius = if (abaRollAligned) 5.5.dp.toPx() else 4.5.dp.toPx(),
+                center = Offset(lx, ly)
+            )
+        }
+
+        // Unobstructed Optical Lock indicators along the perimeter of the circumscribed square
+        // (nothing is drawn on top of the actual star or planet!).
         if (opticalLock.enabled) {
             if (opticalLock.isLocked) {
-                val tx = (opticalLock.screenNormX * size.width).coerceIn(16f, size.width - 16f)
-                val ty = (opticalLock.screenNormY * size.height).coerceIn(16f, size.height - 16f)
-                val lockColor = if (opticalLock.frameRejectedFastMotion) dangerColor else stableColor
-                val half = 18.dp.toPx()
-                val arm = 6.dp.toPx()
-                val sw = 2.dp.toPx()
+                val tx = (opticalLock.screenNormX * size.width).coerceIn(cx - reticleRadius + 6f, cx + reticleRadius - 6f)
+                val ty = (opticalLock.screenNormY * size.height).coerceIn(cy - reticleRadius + 6f, cy + reticleRadius - 6f)
+                val tickLen = 8.dp.toPx()
+                val tickW = 2.5.dp.toPx()
 
-                // Faint tether showing real-time pixel offset being compensated from optical axis
-                drawLine(
-                    color = lockColor.copy(alpha = 0.55f),
-                    start = Offset(cx, cy),
-                    end = Offset(tx, ty),
-                    strokeWidth = 1.2.dp.toPx(),
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 5f))
-                )
-                // Four corner brackets around tracked star/planet
-                drawLine(lockColor, Offset(tx - half, ty - half), Offset(tx - half + arm, ty - half), sw)
-                drawLine(lockColor, Offset(tx - half, ty - half), Offset(tx - half, ty - half + arm), sw)
-                drawLine(lockColor, Offset(tx + half, ty - half), Offset(tx + half - arm, ty - half), sw)
-                drawLine(lockColor, Offset(tx + half, ty - half), Offset(tx + half, ty - half + arm), sw)
-                drawLine(lockColor, Offset(tx - half, ty + half), Offset(tx - half + arm, ty + half), sw)
-                drawLine(lockColor, Offset(tx - half, ty + half), Offset(tx - half, ty + half - arm), sw)
-                drawLine(lockColor, Offset(tx + half, ty + half), Offset(tx + half - arm, ty + half), sw)
-                drawLine(lockColor, Offset(tx + half, ty + half), Offset(tx + half, ty + half - arm), sw)
+                // Outer edge vernier ticks showing tracked X (top/bottom) and Y (left/right)
+                drawLine(lockColor, Offset(tx, cy - reticleRadius - tickLen), Offset(tx, cy - reticleRadius), tickW, StrokeCap.Round)
+                drawLine(lockColor, Offset(tx, cy + reticleRadius), Offset(tx, cy + reticleRadius + tickLen), tickW, StrokeCap.Round)
+                drawLine(lockColor, Offset(cx - reticleRadius - tickLen, ty), Offset(cx - reticleRadius, ty), tickW, StrokeCap.Round)
+                drawLine(lockColor, Offset(cx + reticleRadius, ty), Offset(cx + reticleRadius + tickLen, ty), tickW, StrokeCap.Round)
 
+                // Docked status tag cleanly below the circumscribed square
                 val tagText = if (opticalLock.frameRejectedFastMotion) {
                     "FAST"
                 } else {
@@ -433,21 +674,33 @@ fun SextantReticleCanvas(
                         color = lockColor
                     )
                 )
-                val padH = 5.dp.toPx()
+                val padH = 6.dp.toPx()
                 val padV = 2.dp.toPx()
                 val pw = lockLayout.size.width + padH * 2f
                 val ph = lockLayout.size.height + padV * 2f
-                val lx = (tx - pw / 2f).coerceIn(8f, (size.width - pw - 8f).coerceAtLeast(8f))
-                val ly = (ty - half - ph - 4.dp.toPx()).coerceAtLeast(72f)
-                drawRoundRect(
-                    color = labelBgColor,
-                    topLeft = Offset(lx, ly),
-                    size = Size(pw, ph),
-                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
-                )
-                drawText(lockLayout, topLeft = Offset(lx + padH, ly + padV))
+                val lx = (cx - pw / 2f).coerceIn(8f, (size.width - pw - 8f).coerceAtLeast(8f))
+                val ly = (cy + reticleRadius + tickLen + 5.dp.toPx()).coerceAtMost((size.height - ph - 8f).coerceAtLeast(8f))
+                val lockTagDrawBlock: androidx.compose.ui.graphics.drawscope.DrawScope.() -> Unit = {
+                    drawRoundRect(
+                        color = labelBgColor,
+                        topLeft = Offset(lx, ly),
+                        size = Size(pw, ph),
+                        cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                    )
+                    drawText(lockLayout, topLeft = Offset(lx + padH, ly + padV))
+                }
+                if (invertLabels) {
+                    rotate(
+                        degrees = 180f,
+                        pivot = Offset(lx + pw / 2f, ly + ph / 2f)
+                    ) {
+                        lockTagDrawBlock()
+                    }
+                } else {
+                    lockTagDrawBlock()
+                }
             } else {
-                // Searching ring pulse indicator right inside the crosshair
+                // Searching dashed inner ring indicator inside the circle
                 drawCircle(
                     color = primaryColor.copy(alpha = 0.55f),
                     radius = reticleRadius * 0.62f,

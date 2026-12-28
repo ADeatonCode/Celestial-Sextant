@@ -851,4 +851,1000 @@ class CelestialNavigationUnitTest {
         assertEquals(258, decoded.shaDeg)
         assertEquals(40.0, decoded.shaMin, 0.05)
     }
+
+    @Test
+    fun reassignSightBodyMatchesDirectSightWithoutDoubleApplyingIndexError() {
+        val epochMs = java.time.Instant.parse("2026-12-20T04:00:00Z").toEpochMilli()
+        val lat = 34.05
+        val lon = -118.24
+        val ieArcMin = 15.0 // +15' instrument index error
+
+        val bodyIds = listOf("JUPITER", "VENUS", "MARS", "SATURN", "RIGEL", "SIRIUS", "ALPHARD", "DENEB")
+        for (id in bodyIds) {
+            val ep = AlmanacEngine.computeEphemeris(AlmanacEngine.bodyById(id), epochMs, AlmanacStandard.USNO)
+            assertTrue("$id GHA finite", ep.ghaDeg.isFinite() && ep.ghaDeg in 0.0..360.0)
+            assertTrue("$id Dec finite", ep.decDeg.isFinite() && ep.decDeg in -90.0..90.0)
+        }
+
+        // Capture raw reading as if aimed at Jupiter, then reassign to Sirius
+        val jupiter = AlmanacEngine.bodyById("JUPITER")
+        val sirius = AlmanacEngine.bodyById("SIRIUS")
+        val jupEp = AlmanacEngine.computeEphemeris(jupiter, epochMs, AlmanacStandard.USNO)
+        val sirEp = AlmanacEngine.computeEphemeris(sirius, epochMs, AlmanacStandard.USNO)
+        val (_, sirHc, _) = CelestialFixSolver.computeHcAndZn(lat, lon, sirEp.ghaDeg, sirEp.decDeg)
+        val rawMeasuredHs = AlmanacEngine.apparentSkyAltitudeDeg(sirHc, sirEp, AlmanacStandard.USNO, observerLatDeg = lat) - ieArcMin / 60.0
+
+        val initialCorr = AlmanacEngine.correctAltitude(
+            sextantAltDeg = rawMeasuredHs,
+            limb = ObservedLimb.CENTER,
+            ephemeris = jupEp,
+            standard = AlmanacStandard.USNO,
+            indexErrorArcMin = ieArcMin,
+            heightOfEyeMeters = 0.0,
+            artificialHorizon = true,
+            observerLatDeg = lat
+        )
+        // Reassign uses saved apparentAltDeg (Ha) with indexErrorArcMin = 0.0
+        val reassignedCorr = AlmanacEngine.correctAltitude(
+            sextantAltDeg = initialCorr.apparentAltDeg,
+            limb = ObservedLimb.CENTER,
+            ephemeris = sirEp,
+            standard = AlmanacStandard.USNO,
+            indexErrorArcMin = 0.0,
+            heightOfEyeMeters = 0.0,
+            artificialHorizon = true,
+            observerLatDeg = lat
+        )
+        val offsetNm = (reassignedCorr.observedAltDeg - sirHc) * 60.0
+        assertEquals("Reassigned sight should recover true Sirius Hc within 0.2 nm", 0.0, offsetNm, 0.2)
+    }
+
+    @Test
+    fun pinholeOffsetMatchesExactTangentGeometry() {
+        val viewH = 1920.0
+        val vFovDeg = 66.0
+        val zoom = 1.0
+        val fPx = (viewH * 0.5) * zoom / kotlin.math.tan(Math.toRadians(vFovDeg * 0.5))
+        // Place a star exactly 10° above center on a rolled phone (+30° CW roll)
+        val trueAltOffsetDeg = 10.0
+        val rollDeg = 30.0
+        val unrotDy = -fPx * kotlin.math.tan(Math.toRadians(trueAltOffsetDeg))
+        val rollRad = Math.toRadians(rollDeg)
+        val dxPx = (unrotDy * kotlin.math.sin(rollRad)).toFloat()
+        val dyPx = (unrotDy * kotlin.math.cos(rollRad)).toFloat()
+
+        val offset = com.example.sensors.OpticalOffsetMath.computeAngularOffsetFromPinhole(
+            dxPx = dxPx,
+            dyPx = dyPx,
+            viewHeightPx = viewH,
+            verticalFovDeg = vFovDeg,
+            zoomRatio = zoom,
+            rollDeg = rollDeg,
+            sensorAltDeg = 35.0
+        )
+        assertEquals(trueAltOffsetDeg, offset.deltaAltDeg, 0.01)
+        assertEquals(0.0, offset.deltaAzDeg, 0.01)
+    }
+
+    @Test
+    fun poseHistoryBufferInterpolatesLinearlyAndWrapsAzimuthCleanly() {
+        val buffer = com.example.sensors.PoseHistoryBuffer(maxSamples = 8)
+        buffer.add(
+            1_000_000_000L,
+            com.example.sensors.BackCameraPose(altitudeDeg = 40.0, azimuthDeg = 359.0, rollDeg = -2.0)
+        )
+        buffer.add(
+            1_100_000_000L,
+            com.example.sensors.BackCameraPose(altitudeDeg = 42.0, azimuthDeg = 1.0, rollDeg = 2.0)
+        )
+
+        val mid = buffer.sampleAt(1_050_000_000L)
+        assertNotNull(mid)
+        assertEquals(41.0, mid!!.altitudeDeg, 1e-6)
+        assertEquals(0.0, mid.azimuthDeg, 1e-6)
+        assertEquals(0.0, mid.rollDeg, 1e-6)
+
+        val farGap = buffer.sampleAt(10_000_000_000L)
+        assertEquals(null, farGap)
+    }
+
+    @Test
+    fun reduceSightIgnoresStoredMagnetometerAzimuthAndUsesCalculatedZn() {
+        val epochMs = java.time.Instant.parse("2026-12-21T04:00:00Z").toEpochMilli()
+        val lat = 34.42
+        val lon = -119.70
+        val jupiterEp = AlmanacEngine.computeEphemeris(
+            AlmanacEngine.bodyById("JUPITER"),
+            epochMs,
+            AlmanacStandard.USNO
+        )
+        val (_, expectedHc, expectedZn) = CelestialFixSolver.computeHcAndZn(
+            latDeg = lat,
+            lonDeg = lon,
+            ghaDeg = jupiterEp.ghaDeg,
+            decDeg = jupiterEp.decDeg
+        )
+        val noisyMagSight = SightRecord(
+            id = "mag_test",
+            userId = "u",
+            bodyId = "JUPITER",
+            bodyName = "Jupiter",
+            observedAtEpochMs = epochMs,
+            observedAltDeg = expectedHc,
+            azimuthDeg = (expectedZn + 137.0) % 360.0,
+            ghaDeg = jupiterEp.ghaDeg,
+            decDeg = jupiterEp.decDeg,
+            includedInFix = true
+        )
+        val reduction = CelestialFixSolver.reduceSight(noisyMagSight, lat, lon)
+        assertEquals(expectedZn, reduction.trueAzimuthDeg, 1e-6)
+        assertEquals(0.0, reduction.interceptNm, 1e-6)
+    }
+
+    @Test
+    fun threeSightAverageHelperCombinesEpochsMeanHsAndSpread() {
+        val baseEpoch = 1_797_900_000_000L
+        val samples = listOf(
+            com.example.ui.PendingSightSample(
+                bodyId = "JUPITER",
+                limb = ObservedLimb.CENTER,
+                epochMs = baseEpoch,
+                rawHsDeg = 40.00,
+                jitterArcMin = 1.2,
+                usedOpticalFrames = 20,
+                deltaAltAvgDeg = 0.1,
+                fellBackToSensors = false,
+                refLat = 34.42,
+                refLon = -119.70,
+                phoneLocationAvailable = true,
+                notes = ""
+            ),
+            com.example.ui.PendingSightSample(
+                bodyId = "JUPITER",
+                limb = ObservedLimb.CENTER,
+                epochMs = baseEpoch + 6_000L,
+                rawHsDeg = 40.10,
+                jitterArcMin = 1.5,
+                usedOpticalFrames = 18,
+                deltaAltAvgDeg = -0.1,
+                fellBackToSensors = false,
+                refLat = 34.42,
+                refLon = -119.70,
+                phoneLocationAvailable = true,
+                notes = ""
+            ),
+            com.example.ui.PendingSightSample(
+                bodyId = "JUPITER",
+                limb = ObservedLimb.CENTER,
+                epochMs = baseEpoch + 12_000L,
+                rawHsDeg = 40.20,
+                jitterArcMin = 1.8,
+                usedOpticalFrames = 19,
+                deltaAltAvgDeg = 0.0,
+                fellBackToSensors = false,
+                refLat = 34.42,
+                refLon = -119.70,
+                phoneLocationAvailable = true,
+                notes = ""
+            )
+        )
+        val avg = com.example.ui.ThreeSightAverageHelper.average(samples)
+        assertEquals(baseEpoch + 6_000L, avg.meanEpochMs)
+        assertEquals(40.10, avg.meanRawHsDeg, 1e-6)
+        assertEquals(12.0, avg.spreadArcMin, 1e-6)
+        assertEquals(1.5, avg.meanJitterArcMin, 1e-6)
+        assertEquals(57, avg.totalOpticalFrames)
+        assertEquals(0.0, avg.meanDeltaAltDeg!!, 1e-6)
+        assertFalse(avg.anySensorFallback)
+    }
+
+    @Test
+    fun rollingAverageMergeWindowEnforcesCountTimeTargetLimbAndFixRules() {
+        val t0 = 1_700_000_000_000L
+        fun sample(
+            bodyId: String = "RIGEL",
+            limb: ObservedLimb = ObservedLimb.CENTER,
+            epochMs: Long = t0
+        ) = com.example.ui.PendingSightSample(
+            bodyId = bodyId,
+            limb = limb,
+            epochMs = epochMs,
+            rawHsDeg = 35.0,
+            jitterArcMin = 1.0,
+            usedOpticalFrames = 10,
+            deltaAltAvgDeg = 0.0,
+            fellBackToSensors = false,
+            refLat = 34.42,
+            refLon = -119.70,
+            phoneLocationAvailable = true,
+            notes = ""
+        )
+
+        val oneShot = listOf(sample(epochMs = t0))
+        val twoShots = listOf(sample(epochMs = t0), sample(epochMs = t0 + 90_000L))
+        val threeShots = listOf(
+            sample(epochMs = t0),
+            sample(epochMs = t0 + 60_000L),
+            sample(epochMs = t0 + 120_000L)
+        )
+
+        // Empty list never merges
+        assertFalse(
+            com.example.ui.ThreeSightAverageHelper.canMergeIntoGroup(
+                emptyList(), "fix1", "RIGEL", ObservedLimb.CENTER, "fix1", t0
+            )
+        )
+        // 1 shot -> 2nd shot within exact 2-minute window merges
+        assertTrue(
+            com.example.ui.ThreeSightAverageHelper.canMergeIntoGroup(
+                oneShot, "fix1", "RIGEL", ObservedLimb.CENTER, "fix1", t0 + 120_000L
+            )
+        )
+        // 2 shots -> 3rd shot within 2 minutes of 2nd shot merges (even >2 min after 1st shot)
+        assertTrue(
+            com.example.ui.ThreeSightAverageHelper.canMergeIntoGroup(
+                twoShots, "fix1", "RIGEL", ObservedLimb.CENTER, "fix1", t0 + 200_000L
+            )
+        )
+        // >2 minutes after previous shot starts a new sight
+        assertFalse(
+            com.example.ui.ThreeSightAverageHelper.canMergeIntoGroup(
+                oneShot, "fix1", "RIGEL", ObservedLimb.CENTER, "fix1", t0 + 120_001L
+            )
+        )
+        // 4th shot starts a new sight
+        assertFalse(
+            com.example.ui.ThreeSightAverageHelper.canMergeIntoGroup(
+                threeShots, "fix1", "RIGEL", ObservedLimb.CENTER, "fix1", t0 + 130_000L
+            )
+        )
+        // Different body starts a new sight
+        assertFalse(
+            com.example.ui.ThreeSightAverageHelper.canMergeIntoGroup(
+                oneShot, "fix1", "SIRIUS", ObservedLimb.CENTER, "fix1", t0 + 10_000L
+            )
+        )
+        // Different limb starts a new sight
+        val sunLower = listOf(sample(bodyId = "SUN", limb = ObservedLimb.LOWER, epochMs = t0))
+        assertFalse(
+            com.example.ui.ThreeSightAverageHelper.canMergeIntoGroup(
+                sunLower, "fix1", "SUN", ObservedLimb.UPPER, "fix1", t0 + 10_000L
+            )
+        )
+        // Different fix session starts a new sight
+        assertFalse(
+            com.example.ui.ThreeSightAverageHelper.canMergeIntoGroup(
+                oneShot, "fix1", "RIGEL", ObservedLimb.CENTER, "fix2", t0 + 10_000L
+            )
+        )
+        // Slight sub-second backward clock jitter still merges, large backward jump does not
+        assertTrue(
+            com.example.ui.ThreeSightAverageHelper.canMergeIntoGroup(
+                oneShot, "fix1", "RIGEL", ObservedLimb.CENTER, "fix1", t0 - 500L
+            )
+        )
+        assertFalse(
+            com.example.ui.ThreeSightAverageHelper.canMergeIntoGroup(
+                oneShot, "fix1", "RIGEL", ObservedLimb.CENTER, "fix1", t0 - 10_000L
+            )
+        )
+    }
+
+    @Test
+    fun bodyQuickPickerShowsTop15BrightestAboveHorizonOnly() {
+        val catalog = AlmanacEngine.catalog
+        // Night: Sun set (-5°), Moon not risen (-2°), 20 other bodies above horizon.
+        val aboveIds = catalog.drop(2).take(20).map { it.id }
+        val nightHc = buildMap {
+            put("SUN", -5.0)
+            put("MOON", -2.0)
+            aboveIds.forEach { put(it, 25.0) }
+        }
+
+        // Even if default selected body is SUN, a set Sun MUST NOT appear at night.
+        val top15Night = com.example.ui.components.topBrightestVisibleBodies(
+            catalog = catalog,
+            visibleHcById = nightHc,
+            limit = 15,
+            includeSelectedId = "SUN"
+        )
+        assertEquals(15, top15Night.size)
+        assertFalse(top15Night.any { it.id == "SUN" })
+        assertFalse(top15Night.any { it.id == "MOON" })
+        assertEquals("VENUS", top15Night.first().id)
+        for (i in 1 until top15Night.size) {
+            assertTrue(top15Night[i - 1].magnitude <= top15Night[i].magnitude)
+        }
+
+        // A body below/absent from the horizon map stays hidden even if explicitly selected.
+        val withHiddenManual = com.example.ui.components.topBrightestVisibleBodies(
+            catalog = catalog,
+            visibleHcById = nightHc,
+            limit = 15,
+            includeSelectedId = "MARKAB"
+        )
+        assertFalse(withHiddenManual.any { it.id == "MARKAB" })
+        assertEquals(15, withHiddenManual.size)
+
+        // Explicitly selected body that IS above horizon outside the top 15 is preserved once.
+        val nightHcWithMarkab = nightHc + ("MARKAB" to 12.0)
+        val withManual = com.example.ui.components.topBrightestVisibleBodies(
+            catalog = catalog,
+            visibleHcById = nightHcWithMarkab,
+            limit = 15,
+            includeSelectedId = "MARKAB"
+        )
+        assertEquals("MARKAB", withManual.first().id)
+        assertEquals(16, withManual.size)
+
+        // Dawn/dusk low Sun (+6°): Sun, risen Moon, and risen Venus only (stars washed out).
+        val lowSunHc = mapOf(
+            "SUN" to 6.0,
+            "MOON" to 20.0,
+            "VENUS" to 18.0,
+            "SIRIUS" to 30.0,
+            "JUPITER" to 35.0
+        )
+        val lowSunIds = com.example.ui.components.topBrightestVisibleBodies(catalog, lowSunHc).map { it.id }
+        assertEquals(listOf("SUN", "MOON", "VENUS"), lowSunIds)
+
+        // Bright midday (+40°) with Moon below horizon: Sun only.
+        val brightDayHc = mapOf(
+            "SUN" to 40.0,
+            "MOON" to -10.0,
+            "VENUS" to 22.0,
+            "SIRIUS" to 30.0
+        )
+        val brightDayIds = com.example.ui.components.topBrightestVisibleBodies(catalog, brightDayHc).map { it.id }
+        assertEquals(listOf("SUN"), brightDayIds)
+    }
+
+    @Test
+    fun threeStarAlignSolverRecoversTiltPlaneAndRejectsStackedGeometry() {
+        // True error surface: IE = +12', tiltN = +18', tiltE = -9'
+        val trueB0 = 12.0
+        val trueBN = 18.0
+        val trueBE = -9.0
+        fun errAt(znDeg: Double): Double {
+            val r = znDeg * PI / 180.0
+            return trueB0 + trueBN * cos(r) + trueBE * sin(r)
+        }
+
+        // 1. Well-spaced triangle: 0°, 120°, 240°
+        val wideObs = listOf(0.0, 120.0, 240.0).mapIndexed { i, zn ->
+            val res = errAt(zn)
+            com.example.sensors.AlignStarObservation(
+                bodyId = "S$i",
+                bodyName = "Star$i",
+                trueApparentAltDeg = 40.0,
+                trueZnDeg = zn,
+                measuredAltDeg = 40.0 - res / 60.0,
+                measuredAzDeg = zn,
+                residualIeArcMin = res
+            )
+        }
+        val wideSol = com.example.sensors.ThreeStarAlignSolver.solve(wideObs)
+        assertTrue("Wide 120° triangle must solve full tilt plane", wideSol.tiltPlaneSolved)
+        assertEquals(trueB0, wideSol.indexErrorArcMin, 1e-3)
+        assertEquals(trueBN, wideSol.tiltNorthArcMin, 1e-3)
+        assertEquals(trueBE, wideSol.tiltEastArcMin, 1e-3)
+
+        // 2. Stacked pair (0°, 8°) + third star at 60°: weak horizontal spread => safe mean-IE fallback
+        val stackedObs = listOf(
+            Triple(0.0, 30.0, 10.0),
+            Triple(8.0, 39.0, 10.0),
+            Triple(60.0, 42.0, 16.0)
+        ).mapIndexed { i, (zn, alt, res) ->
+            com.example.sensors.AlignStarObservation(
+                bodyId = "T$i",
+                bodyName = "Test$i",
+                trueApparentAltDeg = alt,
+                trueZnDeg = zn,
+                measuredAltDeg = alt - res / 60.0,
+                measuredAzDeg = zn,
+                residualIeArcMin = res
+            )
+        }
+        val stackedSol = com.example.sensors.ThreeStarAlignSolver.solve(stackedObs)
+        assertFalse("Stacked pair + 60° star must safely skip tilt fit", stackedSol.tiltPlaneSolved)
+        assertEquals(0.0, stackedSol.tiltNorthArcMin, 1e-9)
+        assertEquals(0.0, stackedSol.tiltEastArcMin, 1e-9)
+        assertEquals(12.0, stackedSol.indexErrorArcMin, 1e-6)
+    }
+
+    @Test
+    fun oneBodyAndTwoBodyAlignSolversWorkCorrectly() {
+        // Suppose prior 3-Body alignment left IE = +10', tiltN = +16', tiltE = -8'
+        val savedIe = 10.0
+        val savedN = 16.0
+        val savedE = -8.0
+        // Next day, uniform IE drifted by +4' (now +14'), tilt plane stayed identical.
+        val drift = 4.0
+        fun obsAt(id: String, znDeg: Double): com.example.sensors.AlignStarObservation {
+            val r = znDeg * PI / 180.0
+            val res = (savedIe + drift) + savedN * cos(r) + savedE * sin(r)
+            return com.example.sensors.AlignStarObservation(
+                bodyId = id,
+                bodyName = id,
+                trueApparentAltDeg = 35.0,
+                trueZnDeg = znDeg,
+                measuredAltDeg = 35.0 - res / 60.0,
+                measuredAzDeg = znDeg,
+                residualIeArcMin = res
+            )
+        }
+
+        // 1-Body keeping tilt recovers IE = +14' and ΔIE = +4' while keeping saved N/E tilt intact.
+        val sunObs = obsAt("SUN", 150.0)
+        val trimSol = com.example.sensors.ThreeStarAlignSolver.solveOneBody(
+            obs = sunObs,
+            existingIeArcMin = savedIe,
+            existingTiltNorthArcMin = savedN,
+            existingTiltEastArcMin = savedE,
+            keepTilt = true
+        )
+        assertTrue(trimSol.keptExistingTilt)
+        assertEquals(savedIe + drift, trimSol.indexErrorArcMin, 1e-3)
+        assertEquals(drift, trimSol.deltaIeArcMin, 1e-3)
+        assertEquals(savedN, trimSol.tiltNorthArcMin, 1e-9)
+        assertEquals(savedE, trimSol.tiltEastArcMin, 1e-9)
+
+        // 1-Body fresh clears tilt to 0.
+        val freshOne = com.example.sensors.ThreeStarAlignSolver.solveOneBody(
+            obs = sunObs,
+            existingIeArcMin = savedIe,
+            existingTiltNorthArcMin = savedN,
+            existingTiltEastArcMin = savedE,
+            keepTilt = false
+        )
+        assertFalse(freshOne.keptExistingTilt)
+        assertEquals(0.0, freshOne.tiltNorthArcMin, 1e-9)
+        assertEquals(0.0, freshOne.tiltEastArcMin, 1e-9)
+        assertEquals(sunObs.residualIeArcMin, freshOne.indexErrorArcMin, 1e-6)
+
+        // 2-Body keeping tilt verifies residual spread == 0' and trims IE by +4'.
+        val twoVerify = com.example.sensors.ThreeStarAlignSolver.solveTwoBodies(
+            observations = listOf(obsAt("SUN", 140.0), obsAt("MOON", 260.0)),
+            existingIeArcMin = savedIe,
+            existingTiltNorthArcMin = savedN,
+            existingTiltEastArcMin = savedE,
+            keepTilt = true
+        )
+        assertTrue(twoVerify.keptExistingTilt)
+        assertEquals(0.0, twoVerify.residualSpreadArcMin, 1e-3)
+        assertEquals(savedIe + drift, twoVerify.indexErrorArcMin, 1e-3)
+
+        // 2-Body fresh on wide opposite azimuths (0° and 180°) recovers IE + tiltN exactly.
+        val pairWide = listOf(
+            com.example.sensors.AlignStarObservation("A", "A", 40.0, 0.0, 39.5, 0.0, 26.0),
+            com.example.sensors.AlignStarObservation("B", "B", 40.0, 180.0, 40.1, 180.0, -6.0)
+        )
+        val freshTwo = com.example.sensors.ThreeStarAlignSolver.solveTwoBodies(
+            observations = pairWide,
+            existingIeArcMin = 0.0,
+            existingTiltNorthArcMin = 0.0,
+            existingTiltEastArcMin = 0.0,
+            keepTilt = false
+        )
+        assertTrue(freshTwo.solvedChordTilt)
+        assertEquals(10.0, freshTwo.indexErrorArcMin, 1e-3)
+        assertEquals(16.0, freshTwo.tiltNorthArcMin, 1e-3)
+        assertEquals(0.0, freshTwo.tiltEastArcMin, 1e-3)
+
+        // 2-Body fresh too close in azimuth (<45°) falls back safely to mean IE.
+        val pairClose = listOf(
+            com.example.sensors.AlignStarObservation("A", "A", 40.0, 10.0, 39.8, 10.0, 10.0),
+            com.example.sensors.AlignStarObservation("B", "B", 40.0, 25.0, 39.7, 25.0, 18.0)
+        )
+        val closeSol = com.example.sensors.ThreeStarAlignSolver.solveTwoBodies(
+            observations = pairClose,
+            existingIeArcMin = 0.0,
+            existingTiltNorthArcMin = 0.0,
+            existingTiltEastArcMin = 0.0,
+            keepTilt = false
+        )
+        assertFalse(closeSol.solvedChordTilt)
+        assertEquals(14.0, closeSol.indexErrorArcMin, 1e-6)
+        assertEquals(0.0, closeSol.tiltNorthArcMin, 1e-9)
+    }
+
+    @Test
+    fun firestoreSanitizationHandlesNaNAndInfinity() {
+        assertEquals(0.0, com.example.data.sanitizeFirestoreDouble(Double.NaN, -10.0, 95.0), 1e-9)
+        assertEquals(1.2, com.example.data.sanitizeFirestoreDouble(Double.POSITIVE_INFINITY, 0.05, 10.0, 1.2), 1e-9)
+        assertEquals(95.0, com.example.data.sanitizeFirestoreDouble(120.0, -10.0, 95.0), 1e-9)
+        assertEquals(-10.0, com.example.data.sanitizeFirestoreDouble(-25.0, -10.0, 95.0), 1e-9)
+        assertEquals(0.0, com.example.data.sanitizeFirestoreAngleDeg(Double.NaN), 1e-9)
+        assertEquals(350.0, com.example.data.sanitizeFirestoreAngleDeg(-10.0), 1e-9)
+    }
+
+    @Test
+    fun abaRollFlipCancelsPerpendicularBiasAndDetectsDrift() {
+        val t0 = 1_800_000_000_000L
+        val trueAltDeg = 42.5
+        val biasDeg = 0.25 // +15' perpendicular accelerometer bias
+        val linearDriftDeg = 0.02 // +1.2' drift from t0 to t0+20s
+
+        fun shot(
+            step: com.example.sensors.AbaStep,
+            msOffset: Long,
+            theta: Double,
+            sigma: Double = 1.5,
+            passed: Boolean = true
+        ) = com.example.sensors.AbaShotResult(
+            step = step,
+            bodyId = "SIRIUS",
+            limbCode = "CENTER",
+            utcEpochMs = t0 + msOffset,
+            monotonicTimestampNs = (t0 + msOffset) * 1_000_000L,
+            thetaDeg = theta,
+            azimuthDeg = 180.0,
+            opticalRollDeg = step.targetRollDeg,
+            sigmaArcMin = sigma,
+            quietSamples = if (passed) 12 else 2,
+            totalSamples = 18,
+            usedOpticalFrames = 0,
+            passedStillness = passed
+        )
+
+        // Upright A sees +bias; flipped B (at midpoint 10s) sees -bias + half linear drift; upright A' sees +bias + full drift.
+        val sA = shot(com.example.sensors.AbaStep.SHOT_A, 0L, trueAltDeg + biasDeg)
+        val sB = shot(com.example.sensors.AbaStep.SHOT_B, 10_000L, trueAltDeg - biasDeg + linearDriftDeg * 0.5)
+        val sAP = shot(com.example.sensors.AbaStep.SHOT_A_PRIME, 20_000L, trueAltDeg + biasDeg + linearDriftDeg)
+
+        val highRes = com.example.sensors.LifeboatAccuracyMath.reduceAbaSequence(sA, sB, sAP, windowSec = 60)
+        assertEquals(trueAltDeg + linearDriftDeg * 0.5, highRes.thetaMidDeg, 1e-6)
+        assertEquals(biasDeg * 60.0, highRes.deltaFlipArcMin, 0.5)
+        assertEquals(linearDriftDeg * 60.0, highRes.driftAAArcMin, 1e-4)
+        assertEquals(t0 + 10_000L, highRes.tMidEpochMs)
+        assertEquals(com.example.sensors.SightConfidenceTier.HIGH, highRes.confidenceTier)
+
+        // Higher sigma (5') => MEDIUM tier
+        val medRes = com.example.sensors.LifeboatAccuracyMath.reduceAbaSequence(
+            shot(com.example.sensors.AbaStep.SHOT_A, 0L, trueAltDeg + biasDeg, sigma = 5.0),
+            shot(com.example.sensors.AbaStep.SHOT_B, 10_000L, trueAltDeg - biasDeg, sigma = 5.0),
+            shot(com.example.sensors.AbaStep.SHOT_A_PRIME, 20_000L, trueAltDeg + biasDeg, sigma = 5.0),
+            windowSec = 60
+        )
+        assertEquals(com.example.sensors.SightConfidenceTier.MEDIUM, medRes.confidenceTier)
+
+        // Excessive drift (>10') => LOW tier
+        val driftRes = com.example.sensors.LifeboatAccuracyMath.reduceAbaSequence(
+            shot(com.example.sensors.AbaStep.SHOT_A, 0L, 42.0),
+            shot(com.example.sensors.AbaStep.SHOT_B, 10_000L, 42.0),
+            shot(com.example.sensors.AbaStep.SHOT_A_PRIME, 20_000L, 42.25),
+            windowSec = 60
+        )
+        assertEquals(com.example.sensors.SightConfidenceTier.LOW, driftRes.confidenceTier)
+
+        // History Δflip shift (>10' from recent median) downgrades HIGH to MEDIUM
+        val shiftRes = com.example.sensors.LifeboatAccuracyMath.reduceAbaSequence(
+            sA, sB, sAP,
+            windowSec = 60,
+            recentDeltaFlipArcMinHistory = listOf(0.0, 1.0, 0.5)
+        )
+        assertEquals(false, shiftRes.flipConsistentWithHistory)
+        assertEquals(com.example.sensors.SightConfidenceTier.MEDIUM, shiftRes.confidenceTier)
+    }
+
+    @Test
+    fun burstStillnessGateRejectsShakyAndRequiresFiveQuietSamples() {
+        val g = com.example.sensors.STANDARD_GRAVITY_MPS2
+        val config = com.example.sensors.StillnessGateConfig(
+            burstSampleCount = 10,
+            accelThresholdMps2 = 0.08,
+            gyroThresholdRadPerSec = 0.02,
+            minQuietSamples = 5
+        )
+        val quietSamples = (0 until 6).map { i ->
+            com.example.sensors.BurstImuSample(
+                timestampNs = i * 50_000_000L,
+                altitudeDeg = 35.0 + i * 0.005,
+                azimuthDeg = 120.0,
+                opticalRollDeg = 0.0,
+                accelNormMps2 = g + 0.02,
+                gyroNormRadPerSec = 0.01
+            )
+        }
+        val shakySamples = (6 until 10).map { i ->
+            com.example.sensors.BurstImuSample(
+                timestampNs = i * 50_000_000L,
+                altitudeDeg = 48.0, // gross jerk outlier
+                azimuthDeg = 120.0,
+                opticalRollDeg = 0.0,
+                accelNormMps2 = g + 0.45,
+                gyroNormRadPerSec = 0.15
+            )
+        }
+        val passed = com.example.sensors.LifeboatAccuracyMath.evaluateBurstStillness(
+            quietSamples + shakySamples,
+            config
+        )
+        assertTrue("6 quiet samples should pass gate", passed.passed)
+        assertEquals(6, passed.quietSamples)
+        assertEquals(35.0125, passed.meanAltitudeDeg, 1e-4)
+        assertTrue("Sigma must ignore shaky outlier", passed.sigmaArcMin < 2.0)
+
+        val rejected = com.example.sensors.LifeboatAccuracyMath.evaluateBurstStillness(
+            quietSamples.take(4) + shakySamples,
+            config
+        )
+        assertFalse("Only 4 quiet samples must fail gate (<5)", rejected.passed)
+        assertNotNull(rejected.failureReason)
+    }
+
+    @Test
+    fun averageBurstEvaluationsCombinesThreeReadingsAndFailsFast() {
+        val r1 = com.example.sensors.BurstEvaluationResult(
+            passed = true,
+            totalSamples = 18,
+            quietSamples = 15,
+            meanAltitudeDeg = 40.00,
+            meanAzimuthDeg = 359.0,
+            meanOpticalRollDeg = 179.0,
+            sigmaArcMin = 1.2,
+            passRate = 15.0 / 18.0,
+            usedOpticalFrames = 10,
+            meanAccelErrorMps2 = 0.02,
+            meanGyroNormRadPerSec = 0.008,
+            medianTimestampNs = 100L
+        )
+        val r2 = r1.copy(
+            meanAltitudeDeg = 40.05, // +3.0' above r1
+            meanAzimuthDeg = 1.0,
+            meanOpticalRollDeg = -179.0,
+            sigmaArcMin = 1.0,
+            quietSamples = 16,
+            usedOpticalFrames = 12,
+            medianTimestampNs = 200L
+        )
+        val r3 = r1.copy(
+            meanAltitudeDeg = 40.10, // +6.0' above r1
+            meanAzimuthDeg = 0.0,
+            meanOpticalRollDeg = 180.0,
+            sigmaArcMin = 1.1,
+            quietSamples = 17,
+            usedOpticalFrames = 14,
+            medianTimestampNs = 300L
+        )
+
+        val avg = com.example.sensors.LifeboatAccuracyMath.averageBurstEvaluations(listOf(r1, r2, r3))
+        assertTrue(avg.passed)
+        assertEquals(3, avg.readingCount)
+        assertEquals(40.05, avg.meanAltitudeDeg, 1e-6)
+        assertEquals(6.0, avg.spreadArcMin, 1e-4)
+        assertEquals(54, avg.totalSamples)
+        assertEquals(48, avg.quietSamples)
+        assertEquals(36, avg.usedOpticalFrames)
+        assertEquals(200L, avg.medianTimestampNs)
+        // Circular mean across 359°, 1°, 0° should be 0° (or ~360°).
+        val azErr = abs(com.example.sensors.BackCameraOrientationMath.wrapSignedDegrees(avg.meanAzimuthDeg))
+        assertTrue("Azimuth circular mean should be near 0°, got ${avg.meanAzimuthDeg}", azErr < 0.01)
+        // Circular mean across +179°, -179°, 180° should be near ±180°.
+        assertTrue("Roll circular mean should stay near ±180°", abs(avg.meanOpticalRollDeg) > 179.5)
+        // Inter-reading stddev of [40.00, 40.05, 40.10] is 3.0', which exceeds RMS inner σ (~1.1').
+        assertEquals(3.0, avg.sigmaArcMin, 1e-3)
+
+        val bad = r2.copy(passed = false, failureReason = "Too shaky")
+        val failedAvg = com.example.sensors.LifeboatAccuracyMath.averageBurstEvaluations(
+            evaluations = listOf(r1, bad),
+            failedReadingIndex = 1
+        )
+        assertFalse(failedAvg.passed)
+        assertTrue(failedAvg.failureReason.orEmpty().contains("Reading 2/"))
+    }
+
+    @Test
+    fun twoPointAbSequenceAveragesBiasAndCapsAtMedium() {
+        val t0 = 1_797_296_400_000L
+        val sA = com.example.sensors.AbaShotResult(
+            step = com.example.sensors.AbaStep.SHOT_A,
+            bodyId = "SUN",
+            limbCode = "LOWER",
+            utcEpochMs = t0,
+            monotonicTimestampNs = 100L,
+            thetaDeg = 42.5, // true 42.0 + 0.5° boresight bias
+            azimuthDeg = 180.0,
+            opticalRollDeg = 0.0,
+            sigmaArcMin = 1.2,
+            quietSamples = 16,
+            totalSamples = 18,
+            usedOpticalFrames = 12,
+            passedStillness = true
+        )
+        val sB = sA.copy(
+            step = com.example.sensors.AbaStep.SHOT_B,
+            utcEpochMs = t0 + 12_000L,
+            monotonicTimestampNs = 200L,
+            thetaDeg = 41.5, // true 42.0 - 0.5° boresight bias
+            opticalRollDeg = 180.0,
+            sigmaArcMin = 1.6
+        )
+        val ab = com.example.sensors.LifeboatAccuracyMath.reduceAbSequence(sA, sB, windowSec = 60)
+        assertEquals(42.0, ab.thetaMidDeg, 1e-6)
+        assertEquals(30.0, ab.deltaFlipArcMin, 1e-4)
+        assertEquals(t0 + 6_000L, ab.tMidEpochMs)
+        assertEquals(com.example.sensors.SightConfidenceTier.MEDIUM, ab.confidenceTier)
+        assertTrue(ab.qualityReason.contains("no A' drift check"))
+
+        val expired = com.example.sensors.LifeboatAccuracyMath.reduceAbSequence(sA, sB.copy(utcEpochMs = t0 + 90_000L), windowSec = 60)
+        assertEquals(com.example.sensors.SightConfidenceTier.LOW, expired.confidenceTier)
+    }
+
+    @Test
+    fun opticalRollDoesNotClampUpsideDown180Flip() {
+        val g = com.example.sensors.STANDARD_GRAVITY_MPS2
+        // Upright portrait: gravity along +Y
+        val uprightRoll = com.example.sensors.BackCameraOrientationMath.extractOpticalRollFromGravity(0.0, g)
+        assertEquals(0.0, uprightRoll, 0.1)
+        assertTrue(com.example.sensors.LifeboatAccuracyMath.isRollAligned(uprightRoll, com.example.sensors.AbaStep.SHOT_A))
+        assertFalse(com.example.sensors.LifeboatAccuracyMath.isRollAligned(uprightRoll, com.example.sensors.AbaStep.SHOT_B))
+
+        // Upside-down portrait (180° flip): gravity along -Y
+        val flippedRoll = com.example.sensors.BackCameraOrientationMath.extractOpticalRollFromGravity(0.0, -g)
+        assertEquals(180.0, abs(flippedRoll), 0.1)
+        assertTrue(com.example.sensors.LifeboatAccuracyMath.isRollAligned(flippedRoll, com.example.sensors.AbaStep.SHOT_B))
+        assertTrue(com.example.sensors.LifeboatAccuracyMath.isRollAligned(-175.0, com.example.sensors.AbaStep.SHOT_B))
+        assertTrue(com.example.sensors.LifeboatAccuracyMath.isRollAligned(175.0, com.example.sensors.AbaStep.SHOT_B))
+
+        // Portrait level check must stay 0° when upright OR upside-down, and 90° when sideways.
+        assertEquals(0.0, com.example.sensors.BackCameraOrientationMath.portraitLevelErrorDeg(0.0), 1e-4)
+        assertEquals(0.0, com.example.sensors.BackCameraOrientationMath.portraitLevelErrorDeg(180.0), 1e-4)
+        assertEquals(0.0, com.example.sensors.BackCameraOrientationMath.portraitLevelErrorDeg(-180.0), 1e-4)
+        assertEquals(5.0, com.example.sensors.BackCameraOrientationMath.portraitLevelErrorDeg(-175.0), 1e-4)
+        assertEquals(5.0, com.example.sensors.BackCameraOrientationMath.portraitLevelErrorDeg(175.0), 1e-4)
+        assertEquals(90.0, com.example.sensors.BackCameraOrientationMath.portraitLevelErrorDeg(90.0), 1e-4)
+
+        // Hysteresis check for auto-flipping the viewfinder UI & AR labels right-side up.
+        assertFalse(com.example.sensors.BackCameraOrientationMath.updateInvertedPortraitState(0.0, false))
+        assertFalse(com.example.sensors.BackCameraOrientationMath.updateInvertedPortraitState(95.0, false))
+        assertTrue(com.example.sensors.BackCameraOrientationMath.updateInvertedPortraitState(125.0, false))
+        assertTrue(com.example.sensors.BackCameraOrientationMath.updateInvertedPortraitState(-175.0, false))
+        assertTrue(com.example.sensors.BackCameraOrientationMath.updateInvertedPortraitState(95.0, true))
+        assertFalse(com.example.sensors.BackCameraOrientationMath.updateInvertedPortraitState(-50.0, true))
+    }
+
+    @Test
+    fun threeBodyBiasSolverRecoversLatLonAndConstantBias() {
+        val trueLat = 34.4208
+        val trueLon = -119.6982
+        val injectedBiasArcMin = 15.0 // +15' constant residual elevation bias
+        val t0 = 1_797_296_400_000L
+
+        val bodies = listOf("POLARIS", "SIRIUS", "RIGEL", "ALDEBARAN")
+        val sights = bodies.mapIndexed { idx, id ->
+            val body = AlmanacEngine.bodyById(id)
+            val obsMs = t0 + idx * 30_000L // within 90s (<180s)
+            val ep = AlmanacEngine.computeEphemeris(body, obsMs, AlmanacStandard.USNO)
+            val (_, trueHc, trueZn) = CelestialFixSolver.computeHcAndZn(trueLat, trueLon, ep.ghaDeg, ep.decDeg)
+            SightRecord(
+                id = "bias_$idx",
+                userId = "u",
+                bodyId = body.id,
+                bodyName = body.englishName,
+                observedAtEpochMs = obsMs,
+                observedAltDeg = trueHc + injectedBiasArcMin / 60.0,
+                azimuthDeg = trueZn,
+                ghaDeg = ep.ghaDeg,
+                decDeg = ep.decDeg,
+                includedInFix = true
+            )
+        }
+
+        val sol = CelestialFixSolver.solveThreeBodyFix(
+            sights = sights,
+            assumedLatDeg = trueLat - 0.1,
+            assumedLonDeg = trueLon + 0.1,
+            maxWindowSec = 180L
+        )
+        assertTrue("3-body bias solve must converge", sol.converged)
+        assertEquals(trueLat, sol.improvedLatDeg, 0.005)
+        assertEquals(trueLon, sol.improvedLonDeg, 0.005)
+        assertEquals(injectedBiasArcMin, sol.deltaBiasArcMin, 0.25)
+        assertTrue("RMS residual must be tiny", sol.rmsResidualArcMin < 0.25)
+
+        // Reject when sights span > 180s
+        val wideTime = sights.mapIndexed { idx, s -> s.copy(observedAtEpochMs = t0 + idx * 90_000L) }
+        val rejected = CelestialFixSolver.solveThreeBodyFix(wideTime, trueLat, trueLon, maxWindowSec = 180L)
+        assertFalse(rejected.converged)
+
+        // Reject when fewer than 3 sights
+        val tooFew = CelestialFixSolver.solveThreeBodyFix(sights.take(2), trueLat, trueLon)
+        assertFalse(tooFew.converged)
+    }
+
+    @Test
+    fun staticDriftTestCalculatesPassRateAndSigma() {
+        val g = com.example.sensors.STANDARD_GRAVITY_MPS2
+        val samples = (0 until 10).map { i ->
+            com.example.sensors.BurstImuSample(
+                timestampNs = i * 1_000_000_000L,
+                altitudeDeg = if (i == 9) 0.01 else 0.0,
+                azimuthDeg = 0.0,
+                opticalRollDeg = 0.0,
+                accelNormMps2 = if (i < 8) g else g + 0.2,
+                gyroNormRadPerSec = 0.005
+            )
+        }
+        val res = com.example.sensors.LifeboatAccuracyMath.evaluateStaticDriftTest(samples)
+        assertEquals(9.0, res.durationSec, 1e-6)
+        assertEquals(8, res.quietSamples)
+        assertEquals(0.8, res.stillnessPassRate, 1e-6)
+        assertTrue(res.tiltSigmaArcMin > 0.0)
+        assertEquals(0.6, res.altitudeDriftArcMin, 1e-4)
+    }
+
+    @Test
+    fun effectiveIndexErrorForRollArcMinReversesPitchBiasAt180WhilePreservingWorldTilt() {
+        val settings = com.example.data.SextantSettings(
+            indexErrorArcMin = 120.0,
+            tiltNorthArcMin = 18.0,
+            tiltEastArcMin = -6.0
+        )
+
+        // Due North (0°): world tilt = +18'.
+        assertEquals(138.0, settings.effectiveIndexErrorForRollArcMin(0.0, 0.0), 1e-4)
+        // Flipped 180° upside-down (Shot B): body-frame pitch IE reverses sign to -120', world tilt stays +18'.
+        assertEquals(-102.0, settings.effectiveIndexErrorForRollArcMin(0.0, 180.0), 1e-4)
+        assertEquals(-102.0, settings.effectiveIndexErrorForRollArcMin(0.0, -180.0), 1e-4)
+        // Sideways (90°): body-frame pitch IE projection is 0', world tilt stays +18'.
+        assertEquals(18.0, settings.effectiveIndexErrorForRollArcMin(0.0, 90.0), 1e-4)
+
+        // Due East (90° azimuth): world tilt = -6'.
+        assertEquals(114.0, settings.effectiveIndexErrorForRollArcMin(90.0, 0.0), 1e-4)
+        assertEquals(-126.0, settings.effectiveIndexErrorForRollArcMin(90.0, 180.0), 1e-4)
+    }
+
+    @Test
+    fun invertedReticleProjectionMatchesPhysicalSkyWithoutViewportFlip() {
+        // Project a star offset (dAz, dAlt) using the exact unrotated buffer + (-rollDeg)
+        // math from SextantReticleCanvas, then map buffer (dx, dy) into the USER'S physical
+        // eye frame (right, down) when holding the phone at 0° vs 180°.
+        fun projectToUserEye(dAzDeg: Double, dAltDeg: Double, rollDeg: Double): Pair<Double, Double> {
+            val fPx = 1000.0
+            val rawDx = fPx * kotlin.math.tan(dAzDeg * PI / 180.0)
+            val rawDy = -fPx * kotlin.math.tan(dAltDeg * PI / 180.0)
+            val rollRad = (-rollDeg) * PI / 180.0
+            val bufDx = rawDx * cos(rollRad) - rawDy * sin(rollRad)
+            val bufDy = rawDx * sin(rollRad) + rawDy * cos(rollRad)
+            // When the phone is held physically upside-down, native buffer (+X, +Y) points
+            // to the user's (-X = left, -Y = up), so user-eye axes are negated.
+            return if (abs(rollDeg) >= 150.0) (-bufDx to -bufDy) else (bufDx to bufDy)
+        }
+
+        val upright = projectToUserEye(dAzDeg = 10.0, dAltDeg = 15.0, rollDeg = 0.0)
+        val flippedPos = projectToUserEye(dAzDeg = 10.0, dAltDeg = 15.0, rollDeg = 180.0)
+        val flippedNeg = projectToUserEye(dAzDeg = 10.0, dAltDeg = 15.0, rollDeg = -180.0)
+
+        // Same physical top-right spot in the user's eyes (positive right, negative down).
+        assertTrue(upright.first > 0.0 && upright.second < 0.0)
+        assertEquals(upright.first, flippedPos.first, 1e-6)
+        assertEquals(upright.second, flippedPos.second, 1e-6)
+        assertEquals(upright.first, flippedNeg.first, 1e-6)
+        assertEquals(upright.second, flippedNeg.second, 1e-6)
+
+        // Panning phone RIGHT (dAz drops 10° -> 5°) moves the AR star LEFT in BOTH orientations.
+        val uprightAfterPanRight = projectToUserEye(dAzDeg = 5.0, dAltDeg = 15.0, rollDeg = 0.0)
+        val flippedAfterPanRight = projectToUserEye(dAzDeg = 5.0, dAltDeg = 15.0, rollDeg = 180.0)
+        assertTrue(uprightAfterPanRight.first < upright.first)
+        assertTrue(flippedAfterPanRight.first < flippedPos.first)
+
+        // Tilting phone UP (dAlt drops 15° -> 10°) moves the AR star DOWN in BOTH orientations.
+        val uprightAfterTiltUp = projectToUserEye(dAzDeg = 10.0, dAltDeg = 10.0, rollDeg = 0.0)
+        val flippedAfterTiltUp = projectToUserEye(dAzDeg = 10.0, dAltDeg = 10.0, rollDeg = 180.0)
+        assertTrue(uprightAfterTiltUp.second > upright.second)
+        assertTrue(flippedAfterTiltUp.second > flippedPos.second)
+    }
+
+    @Test
+    fun tangentPlaneProjectionIsExactOnHorizonHighAltitudeAndBehindCamera() {
+        // Facing due North on the horizon: East (+90°) is rightDot=+1, forwardDot=0, angularDistance=90°.
+        val east = com.example.sensors.BackCameraOrientationMath.projectSkyBodyToTangentPlane(
+            cameraAltDeg = 0.0,
+            cameraAzDeg = 0.0,
+            bodyAltDeg = 0.0,
+            bodyAzDeg = 90.0
+        )
+        assertEquals(90.0, east.angularDistanceDeg, 1e-6)
+        assertEquals(1.0, east.rightDot, 1e-6)
+        assertEquals(0.0, east.upDot, 1e-6)
+        assertFalse(east.isInFront)
+
+        // Straight behind camera (South = 180°): isInFront == false, angularDistance == 180°.
+        val behind = com.example.sensors.BackCameraOrientationMath.projectSkyBodyToTangentPlane(
+            cameraAltDeg = 10.0,
+            cameraAzDeg = 0.0,
+            bodyAltDeg = -10.0,
+            bodyAzDeg = 180.0
+        )
+        assertFalse(behind.isInFront)
+        assertEquals(180.0, behind.angularDistanceDeg, 1e-5)
+
+        // High altitude (camera at 60° N, body at same altitude 60° but 40° East):
+        // On the sphere the great circle curves UP above the flat altitude line (upDot > 0).
+        val high = com.example.sensors.BackCameraOrientationMath.projectSkyBodyToTangentPlane(
+            cameraAltDeg = 60.0,
+            cameraAzDeg = 0.0,
+            bodyAltDeg = 60.0,
+            bodyAzDeg = 40.0
+        )
+        assertTrue(high.isInFront)
+        assertTrue(high.rightDot > 0.0)
+        assertTrue("Great-circle arc at same high altitude must curve above camera center", high.upDot > 0.05)
+        // Exact great-circle separation is strictly less than naive dAz * cos(60°) = 20° chord difference?
+        // Actually spherical chord sin(d/2) = cos(60°)*sin(20°) = 0.5*0.34202 => d = 19.72° < 20°.
+        assertTrue(high.angularDistanceDeg < 20.0 && high.angularDistanceDeg > 19.5)
+    }
+
+    @Test
+    fun reticleAngularRadiusMatchesDrawnAimingCircleAndScalesWithZoom() {
+        val r1x = com.example.sensors.BackCameraOrientationMath.computeReticleAngularRadiusDeg(
+            viewWidthPx = 1080f,
+            viewHeightPx = 1920f,
+            verticalFovDeg = 60.0,
+            zoomRatio = 1.0
+        )
+        val r2x = com.example.sensors.BackCameraOrientationMath.computeReticleAngularRadiusDeg(
+            viewWidthPx = 1080f,
+            viewHeightPx = 1920f,
+            verticalFovDeg = 60.0,
+            zoomRatio = 2.0
+        )
+        // At 1080x1920, vFOV=60° -> f = 960 / tan(30°) = 1662.77 px; reticle = 0.24*1080 = 259.2 px -> atan = 8.86°.
+        assertEquals(8.86, r1x, 0.05)
+        assertTrue("2x zoom must halve reticle angular radius approximately", r2x < r1x * 0.52 && r2x > r1x * 0.48)
+    }
+
+    @Test
+    fun lunarDistanceSolverClearsRoundTripAndRecoversWatchError() {
+        val trueEpochMs = java.time.Instant.parse("2026-12-26T04:00:00Z").toEpochMilli()
+        val lat = 34.42
+        val lon = -119.70
+        val sun = AlmanacEngine.bodyById("SUN")
+        val std = AlmanacStandard.USNO
+
+        // 1. True LD matches equatorial spherical separation.
+        val moonEp = AlmanacEngine.computeEphemeris(AlmanacEngine.bodyById("MOON"), trueEpochMs, std)
+        val sunEp = AlmanacEngine.computeEphemeris(sun, trueEpochMs, std)
+        val directLd = com.example.navigation.LunarDistanceSolver.sphericalSeparationFromGhaDecDeg(
+            moonEp.ghaDeg, moonEp.decDeg, sunEp.ghaDeg, sunEp.decDeg
+        )
+        val trueLd = com.example.navigation.LunarDistanceSolver.computeTrueLunarDistanceDeg(sun, trueEpochMs, std)
+        assertEquals(directLd, trueLd, 1e-6)
+
+        // 2. Forward apparent -> clearing round-trip recovers true geocentric LD within a fraction of an arcminute.
+        val (appCenterLd, moonHa, sunHa) = com.example.navigation.LunarDistanceSolver.computeApparentLunarDistanceDeg(
+            companion = sun,
+            utcEpochMs = trueEpochMs,
+            standard = std,
+            observerLatDeg = lat,
+            observerLonDeg = lon
+        )
+        val forwardCleared = com.example.navigation.LunarDistanceSolver.reduceLunarDistance(
+            companion = sun,
+            observedUtcEpochMs = trueEpochMs,
+            measuredLimbDistanceDeg = appCenterLd,
+            moonApparentAltDeg = moonHa,
+            companionApparentAltDeg = sunHa,
+            moonLimb = com.example.navigation.LunarLimb.CENTER,
+            companionLimb = com.example.navigation.LunarLimb.CENTER,
+            standard = std,
+            observerLatDeg = lat
+        )
+        assertEquals(trueLd, forwardCleared.clearedLdDeg, 0.02)
+
+        // 3. Inverse GMT solver recovers an injected +180s (3 min FAST) watch error cleanly.
+        val watchFastSec = 180.0
+        val wrongWatchEpochMs = trueEpochMs + (watchFastSec * 1000.0).toLong()
+        val solved = com.example.navigation.LunarDistanceSolver.solveUtcEpochForClearedLd(
+            companion = sun,
+            seedEpochMs = wrongWatchEpochMs,
+            targetClearedLdDeg = trueLd,
+            standard = std
+        )
+        assertNotNull(solved)
+        val recoveredErrorSec = (wrongWatchEpochMs - solved!!) / 1000.0
+        assertEquals(watchFastSec, recoveredErrorSec, 2.0)
+    }
 }
+

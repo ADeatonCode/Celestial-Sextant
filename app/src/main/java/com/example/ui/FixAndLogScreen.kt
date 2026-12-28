@@ -63,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.almanac.AlmanacEngine
@@ -74,6 +75,8 @@ import com.example.data.SightRecord
 import com.example.navigation.CelestialFixSolver
 import com.example.navigation.ManualAlmanacInputs
 import com.example.navigation.ManualAlmanacResult
+import com.example.navigation.ThreeBodyBiasFixSolution
+import com.example.sensors.SightConfidenceTier
 import com.example.ui.components.FarleyMotionControlCard
 import com.example.ui.components.FarleyWorksheetCard
 import com.example.ui.components.FixSessionDialog
@@ -139,10 +142,8 @@ fun FixAndLogScreen(
             }
         }
     }
-    val activeAssumedLat = activeFixState.activeSession?.assumedLatDeg
-        ?: if (liveState.phoneLocation.available) liveState.phoneLocation.latitude else liveState.settings.drLatDeg
-    val activeAssumedLon = activeFixState.activeSession?.assumedLonDeg
-        ?: if (liveState.phoneLocation.available) liveState.phoneLocation.longitude else liveState.settings.drLonDeg
+    val activeAssumedLat = activeFixState.assumedLatDeg
+    val activeAssumedLon = activeFixState.assumedLonDeg
 
     Box(
         modifier = Modifier
@@ -469,6 +470,14 @@ fun FixAndLogScreen(
                 }
             }
 
+            // Optional 3-Body Simultaneous Bias-Solve hook (ΔLat, ΔLon, Δb) when 3+ sights are logged.
+            val threeBodySol = activeFixState.threeBodyBiasSolution
+            if (threeBodySol != null) {
+                item {
+                    ThreeBodyBiasCard(solution = threeBodySol)
+                }
+            }
+
             // Sight Database Header
             item {
                 Surface(
@@ -581,7 +590,7 @@ fun FixAndLogScreen(
                             sightsInActiveFix,
                             key = { it.id.ifBlank { it.observedAtEpochMs.toString() } }
                         ) { sight ->
-                            val offsetNm = remember(
+                            val reduction = remember(
                                 sight.id,
                                 sight.observedAltDeg,
                                 sight.ghaDeg,
@@ -593,13 +602,16 @@ fun FixAndLogScreen(
                                     sight = sight,
                                     assumedLatDeg = activeAssumedLat,
                                     assumedLonDeg = activeAssumedLon
-                                ).interceptNm
+                                )
                             }
                             val sightKey = sight.id.ifBlank { sight.observedAtEpochMs.toString() }
                             SightRecordCard(
                                 sight = sight,
                                 formattedTime = utcFmt.format(Date(sight.observedAtEpochMs)),
-                                offsetNm = offsetNm,
+                                tMidFormatted = sight.tMidEpochMs?.let { utcFmt.format(Date(it)) },
+                                nightVisionRed = nightVisionRed,
+                                offsetNm = reduction.interceptNm,
+                                calculatedZnDeg = reduction.trueAzimuthDeg,
                                 lopColor = lopColorBySightId[sightKey],
                                 availableSessions = activeFixState.sessions,
                                 onToggleInFix = { onToggleSightInFix(sight) },
@@ -723,7 +735,10 @@ fun FixAndLogScreen(
 private fun SightRecordCard(
     sight: SightRecord,
     formattedTime: String,
+    tMidFormatted: String?,
+    nightVisionRed: Boolean,
     offsetNm: Double,
+    calculatedZnDeg: Double,
     lopColor: androidx.compose.ui.graphics.Color?,
     availableSessions: List<FixSessionRecord>,
     onToggleInFix: () -> Unit,
@@ -798,6 +813,27 @@ private fun SightRecordCard(
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
                             }
+                            if (sight.bodyId.equals(SextantViewModel.UNIDENTIFIED_BODY_ID, ignoreCase = true)) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.border(
+                                        0.8.dp,
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.75f),
+                                        RoundedCornerShape(6.dp)
+                                    )
+                                ) {
+                                    Text(
+                                        text = "NEEDS ID",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            .testTag("needs_id_badge_${sight.id}")
+                                    )
+                                }
+                            }
                             if (sight.manualAlmanac.isNotBlank()) {
                                 Surface(
                                     color = MaterialTheme.colorScheme.tertiaryContainer,
@@ -810,6 +846,28 @@ private fun SightRecordCard(
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                     )
                                 }
+                            }
+                            // Lifeboat-Grade confidence badge (HIGH / MEDIUM / LOW / RE-SHOOT).
+                            val tier = SightConfidenceTier.fromCode(sight.confidenceTier)
+                                ?: SightConfidenceTier.LOW
+                            val badgeColor = confidenceBadgeColor(tier, nightVisionRed)
+                            Surface(
+                                color = badgeColor.copy(alpha = 0.2f),
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.border(
+                                    0.8.dp,
+                                    badgeColor.copy(alpha = 0.65f),
+                                    RoundedCornerShape(6.dp)
+                                )
+                            ) {
+                                Text(
+                                    text = if (sight.confidenceTier.isNotBlank()) tier.displayLabel else "UNVERIFIED",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = badgeColor,
+                                    modifier = Modifier
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        .testTag("confidence_badge_${sight.id}")
+                                )
                             }
                         }
                         Text(
@@ -917,8 +975,69 @@ private fun SightRecordCard(
             ) {
                 DataCell("Alt (Ho)", AlmanacEngine.formatDegMin(sight.observedAltDeg))
                 DataCell("Alt (Ha)", AlmanacEngine.formatDegMin(sight.sextantAltDeg))
-                DataCell("Azimuth", String.format(Locale.US, "%05.1f°", sight.azimuthDeg))
+                DataCell("Zn (Calc)", String.format(Locale.US, "%05.1f°", calculatedZnDeg))
                 DataCell("Offset", offsetLabel, valueColor = offsetColor)
+            }
+
+            // Lifeboat-Grade A–B–A diagnostics readout (θA, θB, θA', Δflip, drift_AA, σ, t_mid UTC).
+            if (sight.thetaADeg != null || sight.sigmaArcMin != null || sight.captureMode.isNotBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        val modeText = when {
+                            sight.captureMode == "ABA" && sight.thetaAPrimeDeg == null -> "A–B 2-PT"
+                            sight.captureMode == "ABA" -> "A–B–A 3-PT"
+                            else -> sight.captureMode.ifBlank { "LEGACY" }
+                        }
+                        val sigmaText = sight.sigmaArcMin?.let { String.format(Locale.US, "σ %.1f'", it) } ?: "σ —"
+                        val quietText = sight.quietSamples?.let { " • $it quiet" } ?: ""
+                        Text(
+                            text = "$modeText • $sigmaText$quietText",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (sight.thetaADeg != null && sight.thetaBDeg != null && sight.thetaAPrimeDeg != null) {
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "θA %.2f° • θB %.2f° • θA' %.2f° • Δflip %+.1f' • drift %+.1f'",
+                                    sight.thetaADeg,
+                                    sight.thetaBDeg,
+                                    sight.thetaAPrimeDeg,
+                                    sight.deltaFlipArcMin ?: 0.0,
+                                    sight.driftAAArcMin ?: 0.0
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else if (sight.thetaADeg != null && sight.thetaBDeg != null) {
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "θA %.2f° • θB %.2f° • Δflip %+.1f' • (no A' drift check)",
+                                    sight.thetaADeg,
+                                    sight.thetaBDeg,
+                                    sight.deltaFlipArcMin ?: 0.0
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (tMidFormatted != null) {
+                            Text(
+                                text = "t_mid: $tMidFormatted",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
             }
 
             // Recorded Phone Latitude & Longitude at time of sight
@@ -1011,6 +1130,77 @@ private fun DataCell(
     }
 }
 
+// Displays the 3-body simultaneous linearized least-squares solve for (ΔLat, ΔLon, Δb).
+@Composable
+private fun ThreeBodyBiasCard(solution: ThreeBodyBiasFixSolution) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f),
+                RoundedCornerShape(14.dp)
+            )
+            .testTag("three_body_bias_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "3-Body Simultaneous Bias Solve",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+                Text(
+                    text = if (solution.converged) "CONVERGED" else "STANDBY",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (solution.converged) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Text(
+                text = solution.statusMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            if (solution.converged) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    DataCell("Δb (Bias)", String.format(Locale.US, "%+.1f'", solution.deltaBiasArcMin), MaterialTheme.colorScheme.primary)
+                    DataCell("ΔLat", String.format(Locale.US, "%+.1f'", solution.deltaLatDeg * 60.0))
+                    DataCell("ΔLon", String.format(Locale.US, "%+.1f'", solution.deltaLonDeg * 60.0))
+                    DataCell("RMS", String.format(Locale.US, "%.1f'", solution.rmsResidualArcMin))
+                }
+            }
+        }
+    }
+}
+
+private fun confidenceBadgeColor(
+    tier: SightConfidenceTier,
+    nightVisionRed: Boolean
+): androidx.compose.ui.graphics.Color = when {
+    nightVisionRed -> when (tier) {
+        SightConfidenceTier.HIGH -> androidx.compose.ui.graphics.Color(0xFFFF8A65)
+        SightConfidenceTier.MEDIUM -> androidx.compose.ui.graphics.Color(0xFFFF5247)
+        SightConfidenceTier.LOW -> androidx.compose.ui.graphics.Color(0xFFD92B20)
+    }
+    else -> when (tier) {
+        SightConfidenceTier.HIGH -> androidx.compose.ui.graphics.Color(0xFF34D399)
+        SightConfidenceTier.MEDIUM -> androidx.compose.ui.graphics.Color(0xFFF2B84B)
+        SightConfidenceTier.LOW -> androidx.compose.ui.graphics.Color(0xFFFF6B5B)
+    }
+}
+
 // Small colored key word shown under the compass plotting map.
 @Composable
 private fun LegendDot(label: String, color: androidx.compose.ui.graphics.Color) {
@@ -1035,7 +1225,6 @@ private fun ManualSightDialog(
     var selectedBody by remember { mutableStateOf(defaultBody) }
     var expanded by remember { mutableStateOf(false) }
     var altText by remember { mutableStateOf(String.format(Locale.US, "%.2f", defaultAlt.coerceIn(0.0, 89.0))) }
-    var azText by remember { mutableStateOf(String.format(Locale.US, "%.1f", defaultAz)) }
     var minsAgoText by remember { mutableStateOf("0") }
     var notes by remember { mutableStateOf("") }
 
@@ -1081,13 +1270,10 @@ private fun ManualSightDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedTextField(
-                    value = azText,
-                    onValueChange = { azText = it },
-                    label = { Text("Azimuth Az (0–360°)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                Text(
+                    text = "Zn is calculated automatically from the body, UTC time, and your assumed position.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 OutlinedTextField(
                     value = minsAgoText,
@@ -1110,10 +1296,9 @@ private fun ManualSightDialog(
             Button(
                 onClick = {
                     val alt = altText.toDoubleOrNull()?.coerceIn(0.0, 90.0) ?: 0.0
-                    val az = azText.toDoubleOrNull() ?: 0.0
                     val minsAgo = minsAgoText.toDoubleOrNull()?.coerceIn(0.0, 1440.0) ?: 0.0
                     val limb = if (selectedBody.hasDiskLimb) ObservedLimb.LOWER else ObservedLimb.CENTER
-                    onSave(selectedBody, limb, alt, az, notes, minsAgo)
+                    onSave(selectedBody, limb, alt, defaultAz, notes, minsAgo)
                 },
                 modifier = Modifier.testTag("confirm_manual_sight_button")
             ) {

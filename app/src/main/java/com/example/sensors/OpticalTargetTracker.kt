@@ -3,6 +3,7 @@ package com.example.sensors
 import androidx.camera.core.ImageProxy
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
@@ -10,6 +11,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tan
 
 // How many degrees off-center the locked star or planet is right now.
 // This lets the app fix shaky hands automatically.
@@ -34,7 +36,8 @@ data class CentroidDetection(
 // Tells the app if we are locked onto a star, where it sits on screen,
 // and what its corrected height (Ha) and compass direction are.
 data class OpticalLockState(
-    val enabled: Boolean = false,
+    // Always enabled automatically — bring the target into the reticle and shoot.
+    val enabled: Boolean = true,
     val isLocked: Boolean = false,
     val screenNormX: Float = 0.5f,
     val screenNormY: Float = 0.5f,
@@ -86,6 +89,42 @@ object OpticalOffsetMath {
         val horizDeg = unrotDx / safePxPerDeg
         val deltaAltDeg = -unrotDy / safePxPerDeg
         // Lines of compass direction squeeze together near the top of the sky, so adjust for that.
+        val cosAlt = cos(sensorAltDeg.coerceIn(-80.0, 80.0) * DEG_TO_RAD).coerceAtLeast(0.18)
+        val deltaAzDeg = horizDeg / cosAlt
+        val totalOffsetDeg = hypot(horizDeg, deltaAltDeg)
+
+        return OpticalAngularOffset(
+            deltaAltDeg = deltaAltDeg,
+            deltaAzDeg = deltaAzDeg,
+            totalOffsetDeg = totalOffsetDeg
+        )
+    }
+
+    /**
+     * Exact pinhole-camera version of [computeAngularOffset].
+     * Uses atan2(pixelOffset, focalLengthPx) instead of a flat pixels-per-degree ratio,
+     * which removes up to ~10% error on wide phone lenses and off-center stars.
+     */
+    fun computeAngularOffsetFromPinhole(
+        dxPx: Float,
+        dyPx: Float,
+        viewHeightPx: Double,
+        verticalFovDeg: Double,
+        zoomRatio: Double,
+        rollDeg: Double,
+        sensorAltDeg: Double
+    ): OpticalAngularOffset {
+        val halfVFovRad = (verticalFovDeg.coerceIn(20.0, 110.0) * 0.5) * DEG_TO_RAD
+        val focalLengthPx = (viewHeightPx.coerceAtLeast(1.0) * 0.5) * zoomRatio.coerceIn(1.0, 12.0) / tan(halfVFovRad)
+        val rollRad = rollDeg * DEG_TO_RAD
+        val cosR = cos(rollRad)
+        val sinR = sin(rollRad)
+
+        val unrotDx = dxPx * cosR - dyPx * sinR
+        val unrotDy = dxPx * sinR + dyPx * cosR
+
+        val horizDeg = atan2(unrotDx, focalLengthPx) / DEG_TO_RAD
+        val deltaAltDeg = atan2(-unrotDy, focalLengthPx) / DEG_TO_RAD
         val cosAlt = cos(sensorAltDeg.coerceIn(-80.0, 80.0) * DEG_TO_RAD).coerceAtLeast(0.18)
         val deltaAzDeg = horizDeg / cosAlt
         val totalOffsetDeg = hypot(horizDeg, deltaAltDeg)

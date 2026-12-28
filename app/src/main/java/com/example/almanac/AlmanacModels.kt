@@ -83,8 +83,8 @@ data class CelestialBody(
     val pmRaArcSecPerYr: Double = 0.0,
     val pmDecArcSecPerYr: Double = 0.0
 ) {
-    fun displayName(standard: AlmanacStandard): String =
-        if (standard == AlmanacStandard.IMCCE) frenchName else englishName
+    // Always show English body names even when the French IMCCE almanac math is selected.
+    fun displayName(standard: AlmanacStandard): String = englishName
 }
 
 // Holds the sky object's exact position in the sky at one moment in time (no internet needed).

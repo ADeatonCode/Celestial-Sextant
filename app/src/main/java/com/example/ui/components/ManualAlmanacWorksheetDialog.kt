@@ -260,7 +260,7 @@ fun ManualAlmanacWorksheetDialog(
                             Text(
                                 text = "Ha ${AlmanacEngine.formatDegMin(locked.haDeg)}  •  Ho ${
                                     AlmanacEngine.formatDegMin(locked.hoDeg)
-                                }  •  Az ${String.format(Locale.US, "%05.1f°", locked.capturedAzDeg)}",
+                                }  •  Zn calculated below",
                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

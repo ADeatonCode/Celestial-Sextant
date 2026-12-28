@@ -205,11 +205,25 @@ class SightRepository(
     }
 
     // Saves one new star, planet, Moon, or Sun sight into your cloud logbook.
-    suspend fun saveSight(sight: SightRecord): Result<String> {
+    // Guards against non-finite values and avoids hanging indefinitely when offline outdoors.
+    suspend fun saveSight(sight: SightRecord): Result<String> =
+        saveSightWithStatus(sight).map { it.id }
+
+    suspend fun saveSightWithStatus(sight: SightRecord): Result<SaveSightStatus> =
+        writeSightInternal(sight = sight, replaceSightId = null)
+
+    // Atomically replaces an earlier sight document with its updated 2- or 3-sight rolling average.
+    // Using batch(delete + create) preserves the exact mean UTC observedAtEpochMs & jitterArcMin
+    // while matching existing firestore.rules strictly and working atomically offline.
+    suspend fun replaceSightWithStatus(previousSightId: String, sight: SightRecord): Result<SaveSightStatus> =
+        writeSightInternal(sight = sight, replaceSightId = previousSightId.takeIf { it.isNotBlank() })
+
+    private suspend fun writeSightInternal(sight: SightRecord, replaceSightId: String?): Result<SaveSightStatus> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights"
         return try {
             val uid = requireUserId()
-            val docRef = db.collection("users").document(uid).collection("sights").document()
+            val colRef = db.collection("users").document(uid).collection("sights")
+            val docRef = colRef.document()
             docPath = docRef.path
 
             val sanitizedFixId = sanitizeFixId(sight.fixId)
@@ -227,7 +241,7 @@ class SightRepository(
             val epochMs = if (sight.observedAtEpochMs > 0L) sight.observedAtEpochMs else System.currentTimeMillis()
 
             // Exact 1:1 field match with firestore.rules (NO "id" field!)
-            val payload = mapOf(
+            val payload = mutableMapOf<String, Any>(
                 "userId" to uid,
                 "fixId" to sanitizedFixId,
                 "bodyId" to sanitizedBodyId,
@@ -235,27 +249,53 @@ class SightRepository(
                 "limb" to sanitizedLimb,
                 "almanacStandard" to sanitizedAlmanac,
                 "observedAtEpochMs" to epochMs,
-                "sextantAltDeg" to sight.sextantAltDeg.coerceIn(-10.0, 95.0),
-                "observedAltDeg" to sight.observedAltDeg.coerceIn(-10.0, 95.0),
-                "azimuthDeg" to ((sight.azimuthDeg % 360.0) + 360.0) % 360.0,
-                "phoneLat" to sight.phoneLat.coerceIn(-90.0, 90.0),
-                "phoneLon" to sight.phoneLon.coerceIn(-180.0, 180.0),
+                "sextantAltDeg" to sanitizeFirestoreDouble(sight.sextantAltDeg, -10.0, 95.0),
+                "observedAltDeg" to sanitizeFirestoreDouble(sight.observedAltDeg, -10.0, 95.0),
+                "azimuthDeg" to sanitizeFirestoreAngleDeg(sight.azimuthDeg),
+                "phoneLat" to sanitizeFirestoreDouble(sight.phoneLat, -90.0, 90.0),
+                "phoneLon" to sanitizeFirestoreDouble(sight.phoneLon, -180.0, 180.0),
                 "phoneLocationAvailable" to sight.phoneLocationAvailable,
-                "ghaDeg" to ((sight.ghaDeg % 360.0) + 360.0) % 360.0,
-                "decDeg" to sight.decDeg.coerceIn(-90.0, 90.0),
-                "dampingTauSec" to sight.dampingTauSec.coerceIn(0.05, 10.0),
-                "jitterArcMin" to sight.jitterArcMin.coerceIn(0.0, 1000.0),
+                "ghaDeg" to sanitizeFirestoreAngleDeg(sight.ghaDeg),
+                "decDeg" to sanitizeFirestoreDouble(sight.decDeg, -90.0, 90.0),
+                "dampingTauSec" to sanitizeFirestoreDouble(sight.dampingTauSec, 0.05, 10.0, 1.2),
+                "jitterArcMin" to sanitizeFirestoreDouble(sight.jitterArcMin, 0.0, 1000.0),
                 "includedInFix" to sight.includedInFix,
                 "notes" to sanitizedNotes,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            docRef.set(payload).await()
-            Result.success(docRef.id)
+            // Optional Lifeboat-Grade A–B–A telemetry fields (only written when populated).
+            if (sight.captureMode in VALID_CAPTURE_MODES) {
+                payload["captureMode"] = sight.captureMode
+            }
+            if (sight.confidenceTier in VALID_CONFIDENCE_TIERS) {
+                payload["confidenceTier"] = sight.confidenceTier
+            }
+            sight.thetaADeg?.let { payload["thetaADeg"] = sanitizeFirestoreDouble(it, -90.0, 95.0) }
+            sight.thetaBDeg?.let { payload["thetaBDeg"] = sanitizeFirestoreDouble(it, -90.0, 95.0) }
+            sight.thetaAPrimeDeg?.let { payload["thetaAPrimeDeg"] = sanitizeFirestoreDouble(it, -90.0, 95.0) }
+            sight.deltaFlipArcMin?.let { payload["deltaFlipArcMin"] = sanitizeFirestoreDouble(it, -5400.0, 5400.0) }
+            sight.driftAAArcMin?.let { payload["driftAAArcMin"] = sanitizeFirestoreDouble(it, -5400.0, 5400.0) }
+            sight.sigmaArcMin?.let { payload["sigmaArcMin"] = sanitizeFirestoreDouble(it, 0.0, 5400.0) }
+            sight.quietSamples?.let { payload["quietSamples"] = it.coerceIn(0, 1000) }
+            sight.tMidEpochMs?.takeIf { it > 0L }?.let { payload["tMidEpochMs"] = it }
+            // Writes queue locally immediately; time out waiting for server ACK when offline outdoors.
+            val acked = kotlinx.coroutines.withTimeoutOrNull(SAVE_ACK_TIMEOUT_MS) {
+                if (replaceSightId != null) {
+                    val batch = db.batch()
+                    batch.delete(colRef.document(replaceSightId))
+                    batch.set(docRef, payload)
+                    batch.commit().await()
+                } else {
+                    docRef.set(payload).await()
+                }
+                true
+            } ?: false
+            Result.success(SaveSightStatus(id = docRef.id, syncedToServer = acked))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docPath)
+            handleFirestoreError(e, if (replaceSightId != null) OperationType.WRITE else OperationType.CREATE, docPath)
             Result.failure(e)
         }
     }
@@ -337,7 +377,10 @@ class SightRepository(
         limb: String,
         observedAltDeg: Double,
         ghaDeg: Double,
-        decDeg: Double
+        decDeg: Double,
+        azimuthDeg: Double? = null,
+        includedInFix: Boolean? = null,
+        notes: String? = null
     ): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {
@@ -349,17 +392,25 @@ class SightRepository(
                 "LOWER", "UPPER", "CENTER" -> limb.uppercase()
                 else -> "CENTER"
             }
-            docRef.update(
-                mapOf(
-                    "bodyId" to bodyId.trim().take(40).ifBlank { "SUN" },
-                    "bodyName" to bodyName.trim().take(60).ifBlank { "Sun" },
-                    "limb" to sanitizedLimb,
-                    "observedAltDeg" to observedAltDeg.coerceIn(-10.0, 95.0),
-                    "ghaDeg" to ((ghaDeg % 360.0) + 360.0) % 360.0,
-                    "decDeg" to decDeg.coerceIn(-90.0, 90.0),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            val updates = mutableMapOf<String, Any>(
+                "bodyId" to bodyId.trim().take(40).ifBlank { "SUN" },
+                "bodyName" to bodyName.trim().take(60).ifBlank { "Sun" },
+                "limb" to sanitizedLimb,
+                "observedAltDeg" to observedAltDeg.coerceIn(-10.0, 95.0),
+                "ghaDeg" to ((ghaDeg % 360.0) + 360.0) % 360.0,
+                "decDeg" to decDeg.coerceIn(-90.0, 90.0),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (azimuthDeg != null) {
+                updates["azimuthDeg"] = ((azimuthDeg % 360.0) + 360.0) % 360.0
+            }
+            if (includedInFix != null) {
+                updates["includedInFix"] = includedInFix
+            }
+            if (notes != null) {
+                updates["notes"] = notes.trim().take(200)
+            }
+            docRef.update(updates).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -369,7 +420,7 @@ class SightRepository(
         }
     }
 
-    // Saves ONLY the body name and paper-Almanac numbers you entered (leaves Ha, Ho, Az, GPS, and UTC untouched).
+    // Saves body name, paper-Almanac numbers, and updated calculated Zn (leaves Ha, Ho, GPS, and UTC untouched).
     suspend fun updateSightManualAlmanac(
         sightId: String,
         bodyId: String,
@@ -377,7 +428,8 @@ class SightRepository(
         limb: String,
         ghaDeg: Double,
         decDeg: Double,
-        manualAlmanac: String
+        manualAlmanac: String,
+        azimuthDeg: Double? = null
     ): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/sights/$sightId"
         return try {
@@ -389,17 +441,19 @@ class SightRepository(
                 "LOWER", "UPPER", "CENTER" -> limb.uppercase()
                 else -> "CENTER"
             }
-            docRef.update(
-                mapOf(
-                    "bodyId" to bodyId.trim().take(40).ifBlank { "SUN" },
-                    "bodyName" to bodyName.trim().take(60).ifBlank { "Sun" },
-                    "limb" to sanitizedLimb,
-                    "ghaDeg" to ((ghaDeg % 360.0) + 360.0) % 360.0,
-                    "decDeg" to decDeg.coerceIn(-90.0, 90.0),
-                    "manualAlmanac" to manualAlmanac.trim().take(600),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            val updates = mutableMapOf<String, Any>(
+                "bodyId" to bodyId.trim().take(40).ifBlank { "SUN" },
+                "bodyName" to bodyName.trim().take(60).ifBlank { "Sun" },
+                "limb" to sanitizedLimb,
+                "ghaDeg" to ((ghaDeg % 360.0) + 360.0) % 360.0,
+                "decDeg" to decDeg.coerceIn(-90.0, 90.0),
+                "manualAlmanac" to manualAlmanac.trim().take(600),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (azimuthDeg != null) {
+                updates["azimuthDeg"] = ((azimuthDeg % 360.0) + 360.0) % 360.0
+            }
+            docRef.update(updates).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -429,5 +483,25 @@ class SightRepository(
 
     private companion object {
         val VALID_FIX_ID_REGEX = Regex("^$|^[a-zA-Z0-9_\\-]+$")
+        val VALID_CAPTURE_MODES = setOf("ABA", "SINGLE", "MANUAL")
+        val VALID_CONFIDENCE_TIERS = setOf("HIGH", "MEDIUM", "LOW")
+        const val SAVE_ACK_TIMEOUT_MS = 8_000L
     }
+}
+
+data class SaveSightStatus(
+    val id: String,
+    val syncedToServer: Boolean
+)
+
+internal fun sanitizeFirestoreDouble(
+    value: Double,
+    min: Double,
+    max: Double,
+    fallback: Double = 0.0
+): Double = (if (value.isFinite()) value else fallback).coerceIn(min, max)
+
+internal fun sanitizeFirestoreAngleDeg(value: Double): Double {
+    if (!value.isFinite()) return 0.0
+    return ((value % 360.0) + 360.0) % 360.0
 }

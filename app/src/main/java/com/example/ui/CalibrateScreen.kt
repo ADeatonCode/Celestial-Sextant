@@ -21,6 +21,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.automirrored.outlined.Logout
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
@@ -65,6 +66,7 @@ fun CalibrateScreen(
     onResetOpticalCalibration: () -> Unit,
     onSyncDrFromPhoneGps: () -> Unit,
     onOpenHelp: () -> Unit,
+    onOpenDebugBenchmark: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     val settings = liveState.settings
@@ -182,7 +184,12 @@ fun CalibrateScreen(
             item {
                 CalibrationCard(title = "Optical Display Alignment (IE & Compass)") {
                     Text(
-                        text = "Tip: On the Sextant viewfinder, aim at the Moon, Sun (selecting LL or UL), or a bright star and tap Align to lock both offsets automatically.",
+                        text = String.format(
+                            Locale.US,
+                            "Tip: Open the Align tab at the bottom for 3-Body, 2-Body, or 1-Body alignment. Saved tilt: N%+.1f' E%+.1f'.",
+                            settings.tiltNorthArcMin,
+                            settings.tiltEastArcMin
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.secondary
                     )
@@ -208,8 +215,89 @@ fun CalibrateScreen(
                             .fillMaxWidth()
                             .testTag("calibration_reset_optical_button")
                     ) {
-                        Text("Reset Optical Offsets (IE 0.0' • Az 0.0°)")
+                        Text("Reset Optical Offsets (IE 0.0' • Tilt 0.0' • AR 0.0°)")
                     }
+                }
+            }
+
+            // Card 2b: Lifeboat-Grade A–B / A–B–A Roll-Flip & Stillness Gate settings.
+            item {
+                CalibrationCard(title = "Lifeboat A–B / A–B–A & Stillness Gate") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("180° Roll-Flip Protocol (A–B / A–B–A)", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Uses 2-point (A → B) or 3-point (A → B → A') flips with 3× averaging per phase, then logs into the selected Fix.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.abaCaptureEnabled,
+                            onCheckedChange = { enabled ->
+                                onUpdateCalibration { it.copy(abaCaptureEnabled = enabled) }
+                            },
+                            modifier = Modifier.testTag("calibration_aba_switch")
+                        )
+                    }
+                    if (settings.abaCaptureEnabled) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            val options = listOf(3 to "A–B–A (Std)", 2 to "A–B (Alt)")
+                            options.forEachIndexed { idx, (pts, label) ->
+                                SegmentedButton(
+                                    shape = SegmentedButtonDefaults.itemShape(index = idx, count = options.size),
+                                    selected = settings.abaFlipPoints == pts,
+                                    onClick = { onUpdateCalibration { it.copy(abaFlipPoints = pts) } },
+                                    modifier = Modifier.testTag("calibration_aba_points_$pts")
+                                ) {
+                                    Text(label, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SliderRow(
+                        label = "A–B–A Bracket Window",
+                        valueText = "${settings.abaWindowSec} s",
+                        value = settings.abaWindowSec.toFloat(),
+                        range = 20f..180f,
+                        onChange = { v -> onUpdateCalibration { it.copy(abaWindowSec = v.toInt()) } },
+                        testTag = "calibration_aba_window_slider"
+                    )
+                    SliderRow(
+                        label = "Burst Samples per Shot",
+                        valueText = "${settings.burstSampleCount}",
+                        value = settings.burstSampleCount.toFloat(),
+                        range = 10f..30f,
+                        onChange = { v -> onUpdateCalibration { it.copy(burstSampleCount = v.toInt()) } },
+                        testTag = "calibration_burst_samples_slider"
+                    )
+                    SliderRow(
+                        label = "Accel Stillness Gate (| |a|−g |)",
+                        valueText = String.format(Locale.US, "%.2f m/s²", settings.stillnessAccelThresholdMps2),
+                        value = settings.stillnessAccelThresholdMps2.toFloat(),
+                        range = 0.02f..0.50f,
+                        onChange = { v -> onUpdateCalibration { it.copy(stillnessAccelThresholdMps2 = v.toDouble()) } },
+                        testTag = "calibration_accel_gate_slider"
+                    )
+                    SliderRow(
+                        label = "Gyro Stillness Gate (|ω|)",
+                        valueText = String.format(Locale.US, "%.3f rad/s", settings.stillnessGyroThresholdRadPerSec),
+                        value = settings.stillnessGyroThresholdRadPerSec.toFloat(),
+                        range = 0.005f..0.25f,
+                        onChange = { v -> onUpdateCalibration { it.copy(stillnessGyroThresholdRadPerSec = v.toDouble()) } },
+                        testTag = "calibration_gyro_gate_slider"
+                    )
+                    Text(
+                        text = "Each shot requires at least 5 quiet burst samples to pass. Tight defaults (0.08 m/s², 0.020 rad/s) target 3–10' repeatability ashore or braced on deck.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 
@@ -460,6 +548,28 @@ fun CalibrateScreen(
                         Icon(Icons.AutoMirrored.Outlined.HelpOutline, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(stringResource(R.string.open_help_manual_button))
+                    }
+                }
+            }
+
+            // Card 8: Developer / Backyard Benchmark Mode shortcut.
+            item {
+                CalibrationCard(title = "Developer / Backyard Benchmark") {
+                    Text(
+                        text = "Run a 60s flat-surface static drift test, a terrestrial A–B–A flip test, and inspect full SensorManager & Camera2 capability readouts.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = onOpenDebugBenchmark,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("calibrate_open_debug_button")
+                    ) {
+                        Icon(Icons.Outlined.BugReport, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Open Benchmark & Diagnostics")
                     }
                 }
             }

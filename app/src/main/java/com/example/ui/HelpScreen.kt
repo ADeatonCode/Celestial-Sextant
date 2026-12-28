@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Explore
@@ -35,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,6 +66,7 @@ private enum class HelpChapter(val label: String, val tag: String) {
     ALL("All Topics", "all"),
     QUICK_START("Quick Start", "quick_start"),
     VIEWFINDER("Viewfinder HUD", "viewfinder"),
+    ALIGN("Sky Alignment", "align"),
     CORRECTIONS("Ha → Ho Math", "corrections"),
     ALMANAC("Almanac", "almanac"),
     FIX("Fix & Running Fix", "fix"),
@@ -72,7 +75,7 @@ private enum class HelpChapter(val label: String, val tag: String) {
 
 // The illustrated instruction book inside the app with pictures, steps, Sun safety tips, and a word list.
 @Composable
-fun HelpScreen() {
+fun HelpScreen(onBack: (() -> Unit)? = null) {
     var selectedChapter by rememberSaveable { mutableStateOf(HelpChapter.ALL) }
 
     fun show(chapter: HelpChapter): Boolean =
@@ -93,6 +96,23 @@ fun HelpScreen() {
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            if (onBack != null) {
+                item(key = "back_bar") {
+                    TextButton(
+                        onClick = onBack,
+                        modifier = Modifier.testTag("help_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Back")
+                    }
+                }
+            }
+
             // Illustrated Hero Banner
             item(key = "hero") {
                 Box(
@@ -178,18 +198,18 @@ fun HelpScreen() {
                     ) {
                         StepRow(
                             step = "1",
-                            title = "Calibrate Compass & Align Sky",
-                            detail = "Wave your phone in a slow figure-8 away from metal. In the Sextant tab, aim at the Moon, Sun (use a proper solar filter!), or a bright star and tap Align to zero out lens pitch (IE) and compass bias."
+                            title = "Calibrate Compass & Open Align Tab",
+                            detail = "Wave your phone in a slow figure-8 away from metal. Open the Align tab at the bottom, tap AR OFF if any label blocks the star, and run a 3-Body, 2-Body, or 1-Body alignment (use a certified solar filter for the Sun!)."
                         )
                         StepRow(
                             step = "2",
                             title = "Select Body & Limb",
-                            detail = "Choose any of the 64 bodies from the quick bar or the Almanac tab. For the Sun or Moon, pick LL (Lower Limb), CTR (Center), or UL (Upper Limb). Stars and planets always use center."
+                            detail = "In the Sextant tab, choose any of the 64 bodies from the quick bar or Almanac tab. For the Sun or Moon, pick LL (Lower Limb), CTR (Center), or UL (Upper Limb). Stars and planets always use center."
                         )
                         StepRow(
                             step = "3",
-                            title = "Steady & Capture Sight",
-                            detail = "Center the body inside the brass target ring until Jitter σ drops low and DAMP LOCK engages. Tap Shoot Sight (or Closest to auto-identify the body nearest your crosshair) for a 2.5-second swell-averaged reading."
+                            title = "Center, Steady & Shoot",
+                            detail = "Bring the body into the aiming reticle — optical tracking locks on automatically with no toggle needed. Tap Shoot and the app handles the rest (stillness gating, bias-cancelling A–B–A bracket or 3× rolling average, and saving immediately)."
                         )
                         StepRow(
                             step = "4",
@@ -212,19 +232,43 @@ fun HelpScreen() {
                         Spacer(modifier = Modifier.height(6.dp))
                         GuideBullet(
                             label = "UTC / UT Chronometer & USNO / IMCCE Toggle",
-                            body = "Celestial navigation relies on exact Greenwich time (4 seconds of time = 1 nautical mile at the equator). Tap the top-left pill to switch between USNO (English / UTC) and IMCCE France (French / UT) conventions."
+                            body = "Celestial navigation relies on exact Greenwich time (4 seconds of time = 1 nautical mile at the equator). Tap the top-left pill to switch between USNO (UTC) and IMCCE (UT) conventions."
                         )
                         GuideBullet(
-                            label = "AR Sky Overlay & Pinch / Quick Zoom (1× to Max)",
-                            body = "Toggle AR to project hollow star-finder rings for all 64 Almanac bodies onto the camera feed without blocking real pinpoint stars. Pinch anywhere on the viewfinder, tap the floating 1× / 2× / 4× / 8× presets, or drag the zoom slider to magnify faint stars and Sun/Moon limbs up to your camera's hardware zoom limit."
+                            label = "AR / AR OFF Toggle & Clear Sighting Labels",
+                            body = "Toggle AR to project star-finder markers and name pills for all 64 Almanac bodies onto the camera feed. Labels use a translucent background, flip left near the right edge, and step cleanly outside the aiming circle when a star is centered. Tap AR OFF anytime for a bare crosshair."
                         )
                         GuideBullet(
-                            label = "Align (One-Tap Optical Calibration)",
-                            body = "Centers a known body (or taps Nearest in the HUD) to automatically solve both Altitude Index Error (IE) and Compass Azimuth Bias. Once calibrated, all drawn AR body symbols automatically turn off and leave only clean name labels beside the real stars, planets, Moon, and Sun (resetting calibration restores the drawn markers)."
+                            label = "Pinch & Quick Zoom (1× to Max)",
+                            body = "Pinch anywhere on the viewfinder, tap the floating 1× / 2× / 4× / 8× presets, or drag the zoom slider to magnify faint stars and Sun/Moon limbs up to your camera's hardware zoom limit."
                         )
                         GuideBullet(
-                            label = "Shoot Sight vs. Closest",
-                            body = "Both run a 2.5-second swell-averaging burst and save a reduced sight to your active Fix Session. Shoot Sight logs your selected target; Closest automatically identifies whichever of the 64 bodies sits closest to your crosshair."
+                            label = "Automatic Optical Lock",
+                            body = "Optical star tracking runs automatically on both the Sextant and Align tabs—there is no lock toggle to flip. Bring any bright star or planet inside the reticle and tap Shoot; a crisp square wraps around the aiming circle with edge ticks showing tracked drift (nothing is drawn over the star itself), and the app seamlessly falls back to damped IMU sensors if no bright point is visible."
+                        )
+                        GuideBullet(
+                            label = "3-Point A–B–A (Standard) & 2-Point A–B (Alternate)",
+                            body = "A–B–A 3pt (0° → 180° → 0°) is the standard mode; tap the chip beside Shoot to switch to A–B 2pt (alternate, 0° → 180°) or Auto 3× (upright only). After Shot A finishes, an in-window prompt tells you to flip the phone 180° until you tap Close or the flip is detected; after Shot B in A–B–A mode, the same prompt asks you to right the phone upright (0°). When held upside-down, the camera view, AR star labels, controls, and prompt all flip right-side up automatically so nothing is upside-down to read. Every phase auto-averages 3 stillness-gated readings and logs directly to your selected Fix once finished."
+                        )
+                        GuideBullet(
+                            label = "Burst Capture, Stillness Gate & Tight Inner 5% Reticle",
+                            body = "Each of the 3 automatic readings per phase captures a ~1-second burst (default 18 samples, configurable 10–30 in Calibrate) synchronized to monotonic sensor timestamps. Samples where ||a| − 9.80665| or |ω| exceed your stillness thresholds (default 0.08 m/s², 0.020 rad/s) are discarded; fewer than 5 quiet samples rejects the burst immediately and prompts a re-shoot. Center the body inside the tight inner 5% reticle circle to minimize lens radial distortion. Camera2 locks focus to infinity, disables OIS when supported (flagging OIS ON! if locked), and offers AE LCK for filtered Sun sights."
+                        )
+                        GuideBullet(
+                            label = "Automatic 3-Reading Average (Both Modes)",
+                            body = "Whether you use A–B–A 180° flip mode or Auto 3× upright mode, tapping Shoot once automatically collects 3 consecutive reticle readings (using Optical Lock frames whenever a bright object is centered, or damped sensors as a fallback), averages all 3 readings with spread and standard deviation, and saves the result—no manual 3-click sequence required."
+                        )
+                        GuideBullet(
+                            label = "15 Brightest Sightable Objects (Day & Night Smart Filter)",
+                            body = "Both the Sextant and Align tabs only show objects strictly above your horizon (Hc > 0°): a set Sun, an unrisen Moon, and below-horizon stars never appear. At night/twilight you get up to the 15 brightest risen objects (sorted brightest first). In low daylight (Sun 0°–12°) only the Sun, risen Moon, and dawn/dusk Venus appear; in bright daylight (Sun >12°) only the Sun and risen Moon appear. Load any fainter star anytime from the Almanac tab."
+                        )
+                        GuideBullet(
+                            label = "Shoot vs. Closest & Outside-Ring Alert",
+                            body = "Shoot logs your selected target using calculated true azimuth (Zn) — never raw magnetometer heading. Closest automatically picks whichever body sits nearest inside the aiming ring (scaled with zoom). If no body is inside the ring (for example if AR shifted), the HUD shows the nearest body and distance with a tap shortcut to fix AR in Align."
+                        )
+                        GuideBullet(
+                            label = "CAL Status Badge",
+                            body = "Displays your saved Index Error (IE), N/E horizon tilt, and AR compass shift. It turns red with CHECK AR (>10° shift) or TAP TO FIX (>120' IE) if a calibration looks off; tap it to jump straight to the Align tab."
                         )
                         GuideBullet(
                             label = "Adaptive Damping (τ) & Micrometer Trim",
@@ -238,12 +282,44 @@ fun HelpScreen() {
                 }
             }
 
+            // Chapter 2: Dedicated Sky Alignment Tab
+            if (show(HelpChapter.ALIGN)) {
+                item(key = "sky_alignment") {
+                    HelpSectionCard(
+                        icon = Icons.Outlined.Explore,
+                        title = "2. Sky Alignment (Dedicated Align Tab)",
+                        subtitle = "Choose 3-Body, 2-Body, or 1-Body alignment, toggle AR off for unobstructed centering, and verify sky geometry."
+                    ) {
+                        GuideBullet(
+                            label = "3-Body Align (Full Horizon Tilt Plane)",
+                            body = "Sight three well-spaced bodies (~90°–120° apart in azimuth) shown on the mini 360° spread compass. Solves constant Index Error (IE), North/East horizon tilt, and AR compass bias, and checks all three GPS-free pairwise sky separations (S1↔S2, S1↔S3, S2↔S3). If stars are clustered too closely horizontally, it safely falls back to mean IE."
+                        )
+                        GuideBullet(
+                            label = "2-Body Align (Verify Tilt or 1D Chord)",
+                            body = "Great for daytime Sun + Moon pairs or quick twilight checks. Always verifies the true S1↔S2 sky separation. Choose Verify Tilt + Trim IE to check your saved 3-body plane (warns if spread >15'), or Fresh 1D Chord Tilt to fit a tilt axis when the two bodies are separated by at least 45° in azimuth."
+                        )
+                        GuideBullet(
+                            label = "1-Body Align (Daytime Sun & Quick Trim)",
+                            body = "Ideal when only the Sun is visible or for a quick mid-session check. Keep Tilt (Trim IE) adjusts only uniform IE while preserving your saved N/E tilt plane. Fresh IE (Zero Tilt) resets tilt to 0' and applies a single-target IE."
+                        )
+                        GuideBullet(
+                            label = "AR / AR OFF Toggle & Top-15 Visible Targets",
+                            body = "Use the top-right AR pill inside the Align tab whenever labels or markers distract from centering the real star or limb. Pick any of the 15 brightest objects currently above your horizon (or tap Nearest), and zoom in for crisp placement."
+                        )
+                        GuideBullet(
+                            label = "Zero AR, Clear, Reset & Large-Shift Alerts",
+                            body = "Zero AR clears only the horizontal compass shift back to 0.0° while keeping your saved IE and N/E tilt plane. Clear discards unfinished 1/3 or 2/3 points. Reset wipes IE, tilt, and AR shift back to 0. If an alignment computes |AR| > 12° or |IE| > 120', the banner warns you immediately (LARGE AR SHIFT / CHECK TARGET) so you can re-shoot cleanly."
+                        )
+                    }
+                }
+            }
+
             // Chapter 2: Sight Reduction (Hs -> Ha -> Ho)
             if (show(HelpChapter.CORRECTIONS)) {
                 item(key = "corrections") {
                     HelpSectionCard(
                         icon = Icons.Outlined.Straighten,
-                        title = "2. Sight Reduction: Converting Ha to Ho",
+                        title = "3. Sight Reduction: Converting Ha to Ho",
                         subtitle = "How calibrated apparent altitude (with built-in gravity artificial horizon) is corrected for atmosphere, parallax, and body size."
                     ) {
                         SightCorrectionDiagram()
@@ -282,7 +358,7 @@ fun HelpScreen() {
                 item(key = "almanac") {
                     HelpSectionCard(
                         icon = Icons.Outlined.MenuBook,
-                        title = "3. The 64-Body Nautical Almanac",
+                        title = "4. The 64-Body Nautical Almanac",
                         subtitle = "All 57 official Selected Navigational Stars, Polaris, 4 planets, Sun, and Moon—computed offline on your device."
                     ) {
                         CelestialSphereDiagram()
@@ -308,7 +384,7 @@ fun HelpScreen() {
                 item(key = "lop_intercept") {
                     HelpSectionCard(
                         icon = Icons.Outlined.Explore,
-                        title = "4. Marcq St-Hilaire Intercept & Lines of Position",
+                        title = "5. Marcq St-Hilaire Intercept & Lines of Position",
                         subtitle = "Turning a single altitude sight into a Line of Position (LOP) on the plotting sheet."
                     ) {
                         InterceptLopDiagram()
@@ -335,7 +411,7 @@ fun HelpScreen() {
                 item(key = "farley_fix") {
                     HelpSectionCard(
                         icon = Icons.Outlined.Explore,
-                        title = "5. Farley \"Teacup\" Stationary & Running Fix",
+                        title = "6. Farley \"Teacup\" Stationary & Running Fix",
                         subtitle = "Solving multi-sight fixes while anchored or underway, plus managing unlimited cloud Fix Sessions."
                     ) {
                         RunningFixDiagram()
@@ -357,6 +433,14 @@ fun HelpScreen() {
                             body = "Expand the Farley Worksheet card to inspect every intermediate value (A, B, C, D, E, G, LON_I, LAT_I, and dist). If your initial Assumed Position is more than 20 nm from the fix, the solver automatically re-iterates from the improved fix until dist < 20 nm."
                         )
                         GuideBullet(
+                            label = "Confidence Badges & A–B–A Diagnostics",
+                            body = "Every saved sight displays a quality badge: HIGH (Green: quiet A–B–A, σ < 3', |drift_AA| < 5', consistent Δflip), MEDIUM (Amber: completed A–B–A with σ 3'–10', moderate drift 5'–10', or Δflip shift), or LOW / RE-SHOOT (Red: failed stillness gate, |drift_AA| > 10', exceeded time window, or single-shot fallback). Cards log θA, θB, θA', Δflip, drift_AA, σ, quiet count, and t_mid (UTC) alongside Ho."
+                        )
+                        GuideBullet(
+                            label = "3-Body Simultaneous Bias Solve (ΔLat, ΔLon, Δb)",
+                            body = "When 3 or more sights are captured within 180 seconds across wide azimuths, Fix & Log runs a 3×3 linearized least-squares solve for (ΔLat, ΔLon, Δb) where Δb absorbs any constant residual elevation bias left after the 180° flip."
+                        )
+                        GuideBullet(
                             label = "Manual Sight Logging (+ Log)",
                             body = "Want to enter a pre-reduced apparent altitude Ha manually? Tap + Log in Fix & Log to enter Ha directly—the app reduces it using the exact same Almanac and Farley solver with Dip = 0'."
                         )
@@ -369,7 +453,7 @@ fun HelpScreen() {
                 item(key = "calibration_tips") {
                     HelpSectionCard(
                         icon = Icons.Outlined.Tune,
-                        title = "6. Calibration Best Practices",
+                        title = "7. Calibration Best Practices",
                         subtitle = "Getting the cleanest sensor readings from a smartphone at sea or ashore."
                     ) {
                         GuideBullet(
@@ -383,6 +467,10 @@ fun HelpScreen() {
                         GuideBullet(
                             label = "Choosing Damping τ",
                             body = "Ashore or in a calm anchorage, use 0.3–0.8 s for quick response. On a rolling deck in swell, raise τ to 1.5–3.0 s so wave motion averages smoothly around the true altitude."
+                        )
+                        GuideBullet(
+                            label = "Lifeboat A–B–A Settings & Backyard Benchmark",
+                            body = "In Calibrate → Lifeboat A–B–A & Stillness Gate, toggle A–B–A mode and tune the bracket window (20–180 s), burst sample count (10–30), accel threshold (0.02–0.50 m/s²), and gyro threshold (0.005–0.250 rad/s). Tap Open Benchmark & Diagnostics to run a 60s flat-surface static drift test, a terrestrial A–B–A flip test, and inspect full SensorManager & Camera2 capability readouts (OIS, AF infinity, AE lock, intrinsics, timestamp source)."
                         )
                         Surface(
                             color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
@@ -455,10 +543,18 @@ fun HelpScreen() {
                             "GHA / SHA" to "Greenwich / Sidereal Hour Angle — westward celestial longitude.",
                             "LHA / Dec" to "Local Hour Angle & Declination — body coordinates for your position.",
                             "IE" to "Index Error — pitch offset removed automatically when aligning on a known body.",
+                            "N / E Tilt" to "North / East horizon tilt plane (arcminutes) solved by 3-Body alignment.",
+                            "AR Shift" to "Horizontal compass bias (°) applied to AR labels only; cleared via Zero AR.",
+                            "Auto 3×" to "Single-click upright capture that automatically takes 3 consecutive reticle readings and saves their average.",
+                            "A–B–A 3pt" to "Standard 3-phase bracket (0° → 180° → 0°) with auto-dismissing flip/right prompts, drift check, and logging to the selected Fix.",
+                            "A–B 2pt" to "Alternate 2-phase flip bracket (0° → 180°), each auto-averaging 3 readings, logged immediately to the selected Fix.",
+                            "Δflip / drift" to "Δflip = (θA − θB)/2 (sensor flip bias); drift_AA = θA' − θA (drift check across the bracket).",
+                            "Δb" to "Constant residual elevation bias solved simultaneously with (ΔLat, ΔLon) from 3+ sights in ≤180 s.",
+                            "AE LCK" to "Camera2 Auto-Exposure Lock on the Sextant screen for holding steady brightness on filtered Sun sights.",
                             "LL / UL" to "Lower Limb / Upper Limb — bottom or top edge of Sun or Moon disk.",
                             "SD / HP" to "Semi-Diameter (body angular radius) & Horizontal Parallax.",
                             "TC / Roffset" to "True Course (°) & Running-Fix advance distance (Speed × Δt).",
-                            "τ / σ" to "Damping time constant (seconds) & live altitude jitter (arcminutes)."
+                            "τ / σ" to "Damping time constant (seconds) & burst/live altitude jitter (arcminutes)."
                         )
                         glossary.forEachIndexed { idx, (term, definition) ->
                             Row(

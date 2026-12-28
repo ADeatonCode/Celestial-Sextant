@@ -29,6 +29,19 @@ service cloud.firestore {
         (data.manualAlmanac is string && data.manualAlmanac.size() <= 600);
     }
 
+    function isValidOptionalAbaMetrics(data) {
+      return (!('captureMode' in data) || data.captureMode in ['ABA', 'SINGLE', 'MANUAL']) &&
+        (!('confidenceTier' in data) || data.confidenceTier in ['HIGH', 'MEDIUM', 'LOW']) &&
+        (!('thetaADeg' in data) || (data.thetaADeg is number && data.thetaADeg >= -90.0 && data.thetaADeg <= 95.0)) &&
+        (!('thetaBDeg' in data) || (data.thetaBDeg is number && data.thetaBDeg >= -90.0 && data.thetaBDeg <= 95.0)) &&
+        (!('thetaAPrimeDeg' in data) || (data.thetaAPrimeDeg is number && data.thetaAPrimeDeg >= -90.0 && data.thetaAPrimeDeg <= 95.0)) &&
+        (!('deltaFlipArcMin' in data) || (data.deltaFlipArcMin is number && data.deltaFlipArcMin >= -5400.0 && data.deltaFlipArcMin <= 5400.0)) &&
+        (!('driftAAArcMin' in data) || (data.driftAAArcMin is number && data.driftAAArcMin >= -5400.0 && data.driftAAArcMin <= 5400.0)) &&
+        (!('sigmaArcMin' in data) || (data.sigmaArcMin is number && data.sigmaArcMin >= 0.0 && data.sigmaArcMin <= 5400.0)) &&
+        (!('quietSamples' in data) || (data.quietSamples is int && data.quietSamples >= 0 && data.quietSamples <= 1000)) &&
+        (!('tMidEpochMs' in data) || (data.tMidEpochMs is int && data.tMidEpochMs > 0));
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -54,6 +67,7 @@ service cloud.firestore {
       return data.userId is string && data.userId == userId &&
         isValidOptionalFixId(data) &&
         isValidOptionalManualAlmanac(data) &&
+        isValidOptionalAbaMetrics(data) &&
         data.bodyId is string && data.bodyId.size() >= 1 && data.bodyId.size() <= 40 &&
         data.bodyName is string && data.bodyName.size() >= 1 && data.bodyName.size() <= 60 &&
         data.limb is string && data.limb in ['LOWER', 'UPPER', 'CENTER'] &&
@@ -126,7 +140,10 @@ service cloud.firestore {
           'observedAtEpochMs', 'sextantAltDeg', 'observedAltDeg', 'azimuthDeg',
           'phoneLat', 'phoneLon', 'phoneLocationAvailable',
           'ghaDeg', 'decDeg', 'dampingTauSec', 'jitterArcMin',
-          'includedInFix', 'notes', 'manualAlmanac', 'createdAt', 'updatedAt'
+          'includedInFix', 'notes', 'manualAlmanac',
+          'captureMode', 'confidenceTier', 'thetaADeg', 'thetaBDeg', 'thetaAPrimeDeg',
+          'deltaFlipArcMin', 'driftAAArcMin', 'sigmaArcMin', 'quietSamples', 'tMidEpochMs',
+          'createdAt', 'updatedAt'
         ]) &&
         isValidSightRecord(incoming(), userId);
 
@@ -138,7 +155,10 @@ service cloud.firestore {
           'observedAtEpochMs', 'sextantAltDeg', 'observedAltDeg', 'azimuthDeg',
           'phoneLat', 'phoneLon', 'phoneLocationAvailable',
           'ghaDeg', 'decDeg', 'dampingTauSec', 'jitterArcMin',
-          'includedInFix', 'notes', 'manualAlmanac', 'createdAt', 'updatedAt'
+          'includedInFix', 'notes', 'manualAlmanac',
+          'captureMode', 'confidenceTier', 'thetaADeg', 'thetaBDeg', 'thetaAPrimeDeg',
+          'deltaFlipArcMin', 'driftAAArcMin', 'sigmaArcMin', 'quietSamples', 'tMidEpochMs',
+          'createdAt', 'updatedAt'
         ]) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&

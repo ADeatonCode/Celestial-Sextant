@@ -16,16 +16,32 @@ import com.example.data.SextantSettings
 import com.example.data.SightRecord
 import com.example.data.SightRepository
 import com.example.navigation.CelestialFixSolution
+import com.example.navigation.CelestialFixSolver
 import com.example.navigation.ManualAlmanacInputs
 import com.example.navigation.ManualAlmanacResult
 import com.example.navigation.ManualAlmanacWorksheet
-import com.example.navigation.CelestialFixSolver
+import com.example.navigation.ThreeBodyBiasFixSolution
+import com.example.sensors.AbaReductionResult
+import com.example.sensors.AbaShotResult
+import com.example.sensors.AbaStep
+import com.example.sensors.AlignMode
+import com.example.sensors.AlignStarObservation
 import com.example.sensors.BackCameraOrientationMath
+import com.example.sensors.BurstEvaluationResult
+import com.example.sensors.BurstImuSample
+import com.example.sensors.DeviceCapabilityReport
+import com.example.sensors.LifeboatAccuracyMath
+import com.example.sensors.OneBodyAlignSolution
 import com.example.sensors.OpticalLockState
 import com.example.sensors.PhoneLocationState
 import com.example.sensors.PhoneLocationTracker
 import com.example.sensors.SensorTelemetry
 import com.example.sensors.SextantSensorEngine
+import com.example.sensors.SightConfidenceTier
+import com.example.sensors.StillnessGateConfig
+import com.example.sensors.ThreeStarAlignSolution
+import com.example.sensors.ThreeStarAlignSolver
+import com.example.sensors.TwoBodyAlignSolution
 import com.google.firebase.firestore.FirebaseFirestoreException
 import java.util.Locale
 import kotlin.math.PI
@@ -81,8 +97,28 @@ data class ActiveFixUiState(
     val trueCourseDeg: Double = 0.0,
     val assumedLatDeg: Double = 37.7749,
     val assumedLonDeg: Double = -122.4194,
-    val fixSolution: CelestialFixSolution? = null
+    val fixSolution: CelestialFixSolution? = null,
+    val threeBodyBiasSolution: ThreeBodyBiasFixSolution? = null
 )
+
+// Progress state for the guided 3-point A–B–A (standard) or 2-point A–B (alternate) roll-flip bracket.
+data class AbaSequenceUiState(
+    val nextStep: AbaStep = AbaStep.SHOT_A,
+    val targetPoints: Int = 3,
+    val lockedBodyId: String? = null,
+    val lockedBodyName: String? = null,
+    val lockedLimb: ObservedLimb? = null,
+    val shotA: AbaShotResult? = null,
+    val shotB: AbaShotResult? = null,
+    val startedAtEpochMs: Long = 0L,
+    val lastReduction: AbaReductionResult? = null,
+    val lastRejectionMessage: String? = null,
+    val pendingRollPrompt: AbaStep? = null,
+    val isUnidentified: Boolean = false,
+    val recentDeltaFlipHistoryArcMin: List<Double> = emptyList()
+) {
+    val inProgress: Boolean get() = shotA != null
+}
 
 // Progress info shown while taking a multi-sample sight or aligning on a star.
 data class BurstCaptureState(
@@ -91,6 +127,85 @@ data class BurstCaptureState(
     val sampleCount: Int = 0,
     val label: String = ""
 )
+
+// One captured shot waiting to be averaged with 2 more shots on the same target.
+data class PendingSightSample(
+    val bodyId: String,
+    val limb: ObservedLimb,
+    val epochMs: Long,
+    val rawHsDeg: Double,
+    val jitterArcMin: Double,
+    val usedOpticalFrames: Int,
+    val deltaAltAvgDeg: Double?,
+    val fellBackToSensors: Boolean,
+    val refLat: Double,
+    val refLon: Double,
+    val phoneLocationAvailable: Boolean,
+    val notes: String
+)
+
+// Combined result created once 3 consecutive sights on the same target are averaged.
+data class AveragedSightResult(
+    val meanEpochMs: Long,
+    val meanRawHsDeg: Double,
+    val spreadArcMin: Double,
+    val meanJitterArcMin: Double,
+    val totalOpticalFrames: Int,
+    val meanDeltaAltDeg: Double?,
+    val anySensorFallback: Boolean,
+    val refLat: Double,
+    val refLon: Double,
+    val phoneLocationAvailable: Boolean
+)
+
+// Pure math and grouping helper for rolling 1-to-3 consecutive sights within a 2-minute window.
+object ThreeSightAverageHelper {
+    const val REQUIRED_SHOTS = 3
+    const val MERGE_WINDOW_MS = 120_000L
+    // Allows slight sub-second clock jitter while blocking large backward jumps.
+    private const val MAX_BACKWARD_CLOCK_SKEW_MS = 5_000L
+
+    // Returns true only when the new shot can roll into the current 1- or 2-shot saved average:
+    // same body, same limb, same Fix Session, fewer than 3 shots so far, and within 2 minutes of the last shot.
+    fun canMergeIntoGroup(
+        existing: List<PendingSightSample>,
+        existingFixId: String?,
+        bodyId: String,
+        limb: ObservedLimb,
+        fixId: String,
+        epochMs: Long
+    ): Boolean {
+        if (existing.isEmpty() || existing.size >= REQUIRED_SHOTS) return false
+        if (existingFixId != fixId) return false
+        val first = existing.first()
+        if (first.bodyId != bodyId || first.limb != limb) return false
+        val last = existing.last()
+        val deltaMs = epochMs - last.epochMs
+        return deltaMs in -MAX_BACKWARD_CLOCK_SKEW_MS..MERGE_WINDOW_MS
+    }
+
+    fun average(samples: List<PendingSightSample>): AveragedSightResult {
+        require(samples.isNotEmpty()) { "Need at least one sight sample to average" }
+        val baseEpoch = samples.first().epochMs
+        val meanDeltaMs = samples.map { it.epochMs - baseEpoch }.average().toLong()
+        val hsValues = samples.map { it.rawHsDeg }
+        val spreadArcMin = ((hsValues.maxOrNull() ?: 0.0) - (hsValues.minOrNull() ?: 0.0)) * 60.0
+        val deltaAlts = samples.mapNotNull { it.deltaAltAvgDeg }
+        val lastLoc = samples.last()
+        return AveragedSightResult(
+            meanEpochMs = baseEpoch + meanDeltaMs,
+            meanRawHsDeg = hsValues.average(),
+            spreadArcMin = spreadArcMin,
+            meanJitterArcMin = samples.map { it.jitterArcMin }.average(),
+            totalOpticalFrames = samples.sumOf { it.usedOpticalFrames },
+            meanDeltaAltDeg = if (deltaAlts.isNotEmpty()) deltaAlts.average() else null,
+            anySensorFallback = samples.any { it.fellBackToSensors },
+            refLat = lastLoc.refLat,
+            refLon = lastLoc.refLon,
+            phoneLocationAvailable = lastLoc.phoneLocationAvailable
+        )
+    }
+}
 
 // One star, planet, Sun, or Moon ready to be drawn on the camera screen.
 data class SkyOverlayBody(
@@ -149,6 +264,15 @@ data class LiveSextantUiState(
     val skyOverlayBodies: List<SkyOverlayBody> = emptyList(),
     val opticalLock: OpticalLockState = OpticalLockState(),
     val burstCapture: BurstCaptureState = BurstCaptureState(),
+    val autoSelectClosest: Boolean = true,
+    val threeStarAlignPoints: List<AlignStarObservation> = emptyList(),
+    val lastOneBodySolution: OneBodyAlignSolution? = null,
+    val lastTwoBodySolution: TwoBodyAlignSolution? = null,
+    val lastThreeStarSolution: ThreeStarAlignSolution? = null,
+    val abaState: AbaSequenceUiState = AbaSequenceUiState(),
+    val deviceCapabilities: DeviceCapabilityReport = DeviceCapabilityReport(),
+    val unidentifiedFlashId: Long = 0L,
+    val pendingIdentifySight: SightRecord? = null,
     val statusBanner: String? = null
 )
 
@@ -164,11 +288,22 @@ class SextantViewModel(
 
     private val _utcEpochMs = MutableStateFlow(System.currentTimeMillis())
     private val _selectedBody = MutableStateFlow(AlmanacEngine.catalog.first())
+    private var hasAutoPickedInitialBody = false
     private val _selectedLimb = MutableStateFlow(ObservedLimb.LOWER)
     private val _micrometerTrimDeg = MutableStateFlow(0.0)
     private val _cameraVerticalFovDeg = MutableStateFlow(54.0)
-    private val _opticalLockState = MutableStateFlow(OpticalLockState())
+    // Optical target locking is always active automatically whenever the camera sees a bright object.
+    private val _opticalLockState = MutableStateFlow(OpticalLockState(enabled = true))
     private val _burstCapture = MutableStateFlow(BurstCaptureState())
+    private val _autoSelectClosest = MutableStateFlow(true)
+    private val _threeStarAlignPoints = MutableStateFlow<List<AlignStarObservation>>(emptyList())
+    private val _lastOneBodySolution = MutableStateFlow<OneBodyAlignSolution?>(null)
+    private val _lastTwoBodySolution = MutableStateFlow<TwoBodyAlignSolution?>(null)
+    private val _lastThreeStarSolution = MutableStateFlow<ThreeStarAlignSolution?>(null)
+    private val _abaState = MutableStateFlow(AbaSequenceUiState())
+    private val _deviceCapabilities = MutableStateFlow(DeviceCapabilityReport())
+    private val _unidentifiedFlashId = MutableStateFlow(0L)
+    private val _pendingIdentifySight = MutableStateFlow<SightRecord?>(null)
     private val _statusBanner = MutableStateFlow<String?>(null)
 
     // null = auto-pick latest saved Fix Session (or "" unassigned if no sessions exist)
@@ -254,10 +389,64 @@ class SextantViewModel(
         BaseInputs(utc, body, limb, trim, prefs)
     }
 
+    private data class ExtraAlignState(
+        val alignPoints: List<AlignStarObservation>,
+        val lastOneBody: OneBodyAlignSolution?,
+        val lastTwoBody: TwoBodyAlignSolution?,
+        val lastSolution: ThreeStarAlignSolution?,
+        val abaState: AbaSequenceUiState,
+        val deviceCapabilities: DeviceCapabilityReport,
+        val unidentifiedFlashId: Long,
+        val pendingIdentifySight: SightRecord?
+    )
+
+    private val alignSolutionsFlow = combine(
+        _lastOneBodySolution,
+        _lastTwoBodySolution,
+        _lastThreeStarSolution
+    ) { one, two, three -> Triple(one, two, three) }
+
+    private val identifyMetaFlow = combine(
+        _unidentifiedFlashId,
+        _pendingIdentifySight
+    ) { flashId, pending -> flashId to pending }
+
+    private val lifeboatMetaFlow = combine(
+        _abaState,
+        _deviceCapabilities,
+        identifyMetaFlow
+    ) { aba, caps, idMeta -> Triple(aba, caps, idMeta) }
+
+    private val avgStateFlow = combine(
+        _threeStarAlignPoints,
+        alignSolutionsFlow,
+        lifeboatMetaFlow
+    ) { alignPts, sols, meta ->
+        ExtraAlignState(
+            alignPoints = alignPts,
+            lastOneBody = sols.first,
+            lastTwoBody = sols.second,
+            lastSolution = sols.third,
+            abaState = meta.first,
+            deviceCapabilities = meta.second,
+            unidentifiedFlashId = meta.third.first,
+            pendingIdentifySight = meta.third.second
+        )
+    }
+
     private data class CameraCaptureState(
         val fovDeg: Double,
         val opticalLock: OpticalLockState,
         val burst: BurstCaptureState,
+        val autoSelectClosest: Boolean,
+        val alignPoints: List<AlignStarObservation>,
+        val lastOneBodySolution: OneBodyAlignSolution?,
+        val lastTwoBodySolution: TwoBodyAlignSolution?,
+        val lastAlignSolution: ThreeStarAlignSolution?,
+        val abaState: AbaSequenceUiState,
+        val deviceCapabilities: DeviceCapabilityReport,
+        val unidentifiedFlashId: Long,
+        val pendingIdentifySight: SightRecord?,
         val banner: String?
     )
 
@@ -265,9 +454,26 @@ class SextantViewModel(
         _cameraVerticalFovDeg,
         _opticalLockState,
         _burstCapture,
+        _autoSelectClosest,
+        avgStateFlow,
         _statusBanner
-    ) { fov, optLock, burst, banner ->
-        CameraCaptureState(fov, optLock, burst, banner)
+    ) { args ->
+        val extra = args[4] as ExtraAlignState
+        CameraCaptureState(
+            fovDeg = args[0] as Double,
+            opticalLock = args[1] as OpticalLockState,
+            burst = args[2] as BurstCaptureState,
+            autoSelectClosest = args[3] as Boolean,
+            alignPoints = extra.alignPoints,
+            lastOneBodySolution = extra.lastOneBody,
+            lastTwoBodySolution = extra.lastTwoBody,
+            lastAlignSolution = extra.lastSolution,
+            abaState = extra.abaState,
+            deviceCapabilities = extra.deviceCapabilities,
+            unidentifiedFlashId = extra.unidentifiedFlashId,
+            pendingIdentifySight = extra.pendingIdentifySight,
+            banner = args[5] as String?
+        )
     }
 
     val liveState: StateFlow<LiveSextantUiState> = combine(
@@ -373,14 +579,33 @@ class SextantViewModel(
             ).also { cachedSky = it }
         }
 
+        // On first load at night (when default Sun is below the horizon), auto-select the brightest
+        // sightable object instead of leaving Shoot stuck on a set Sun.
+        if (!hasAutoPickedInitialBody && skySnapshot.visibleBodies.isNotEmpty()) {
+            hasAutoPickedInitialBody = true
+            val currentHc = skySnapshot.visibleBodies.firstOrNull { it.id == inputs.body.id }?.hcDeg ?: -90.0
+            if (currentHc <= 0.0) {
+                val brightestRisen = skySnapshot.visibleBodies
+                    .filter { it.hcDeg > 0.0 }
+                    .minByOrNull { it.magnitude }
+                if (brightestRisen != null) {
+                    _selectedBody.value = AlmanacEngine.bodyById(brightestRisen.id)
+                }
+            }
+        }
+
         val ephemeris = skySnapshot.selectedEphemeris
         val hsDeg = (sensor.dampenedAltitudeDeg + inputs.trim).coerceIn(-89.5, 90.0)
+        val liveEffIeArcMin = inputs.prefs.effectiveIndexErrorForRollArcMin(
+            skySnapshot.predictedZnDeg,
+            sensor.trackingOpticalRollDeg
+        )
         val correction = AlmanacEngine.correctAltitude(
             sextantAltDeg = hsDeg,
             limb = effectiveLimb,
             ephemeris = ephemeris,
             standard = inputs.prefs.almanacStandard,
-            indexErrorArcMin = inputs.prefs.indexErrorArcMin,
+            indexErrorArcMin = liveEffIeArcMin,
             heightOfEyeMeters = 0.0,
             artificialHorizon = true,
             temperatureCelsius = inputs.prefs.temperatureCelsius,
@@ -389,9 +614,13 @@ class SextantViewModel(
             observerElevationMeters = inputs.prefs.observerElevationMeters
         )
 
-        // Calibrated optical pointing (applies saved Index Error & Compass Bias)
+        // Calibrated optical pointing (applies roll-projected Index Error, 3-star horizon tilt & AR compass bias)
+        val trackingEffIeArcMin = inputs.prefs.effectiveIndexErrorForRollArcMin(
+            BackCameraOrientationMath.normalizeAzimuth(sensor.trackingAzimuthDeg + inputs.prefs.azimuthBiasDeg),
+            sensor.trackingOpticalRollDeg
+        )
         val calibratedTrackingAltDeg = (
-            sensor.trackingAltitudeDeg + inputs.trim + inputs.prefs.indexErrorArcMin / 60.0
+            sensor.trackingAltitudeDeg + inputs.trim + trackingEffIeArcMin / 60.0
             ).coerceIn(-89.5, 89.5)
         val calibratedTrackingAzDeg = BackCameraOrientationMath.normalizeAzimuth(
             sensor.trackingAzimuthDeg + inputs.prefs.azimuthBiasDeg
@@ -401,13 +630,15 @@ class SextantViewModel(
             sensor.azimuthDeg + inputs.prefs.azimuthBiasDeg
         )
 
-        // Measure "Closest" using calm damped aim so tapping the button doesn't jolt onto another star.
-        val cosAlt = cos(calibratedDampedAltDeg.coerceIn(-80.0, 80.0) * (PI / 180.0)).coerceAtLeast(0.18)
+        // Measure "Closest" using exact 3D great-circle spherical separation from the fast tracking pose
+        // so the Closest chip always matches the star physically inside the center aiming ring, even near zenith.
         val skyOverlay = skySnapshot.visibleBodies.map { body ->
-            val dAz = BackCameraOrientationMath.wrapSignedDegrees(body.znDeg - calibratedDampedAzDeg)
-            val dAlt = body.apparentAltDeg - calibratedDampedAltDeg
-            val horizDeg = dAz * cosAlt
-            val angDist = sqrt(horizDeg * horizDeg + dAlt * dAlt)
+            val angDist = ThreeStarAlignSolver.sphericalSeparationDeg(
+                alt1Deg = calibratedTrackingAltDeg,
+                az1Deg = calibratedTrackingAzDeg,
+                alt2Deg = body.apparentAltDeg,
+                az2Deg = body.znDeg
+            )
             body.copy(angularDistanceDeg = angDist)
         }
 
@@ -430,6 +661,15 @@ class SextantViewModel(
             skyOverlayBodies = skyOverlay,
             opticalLock = optLock,
             burstCapture = burst,
+            autoSelectClosest = camState.autoSelectClosest,
+            threeStarAlignPoints = camState.alignPoints,
+            lastOneBodySolution = camState.lastOneBodySolution,
+            lastTwoBodySolution = camState.lastTwoBodySolution,
+            lastThreeStarSolution = camState.lastAlignSolution,
+            abaState = camState.abaState,
+            deviceCapabilities = camState.deviceCapabilities,
+            unidentifiedFlashId = camState.unidentifiedFlashId,
+            pendingIdentifySight = camState.pendingIdentifySight,
             statusBanner = banner
         )
     }.flowOn(Dispatchers.Default).stateIn(
@@ -502,6 +742,14 @@ class SextantViewModel(
             )
         }
 
+        val threeBodySolution = if (includedSights.size >= 3) {
+            CelestialFixSolver.solveThreeBodyFix(
+                sights = includedSights,
+                assumedLatDeg = assumedLat,
+                assumedLonDeg = assumedLon
+            )
+        } else null
+
         ActiveFixUiState(
             sessions = sessions,
             selectedFixId = resolvedFixId,
@@ -515,7 +763,8 @@ class SextantViewModel(
             trueCourseDeg = trueCourseDeg,
             assumedLatDeg = assumedLat,
             assumedLonDeg = assumedLon,
-            fixSolution = solution
+            fixSolution = solution,
+            threeBodyBiasSolution = threeBodySolution
         )
     }.stateIn(
         scope = viewModelScope,
@@ -553,6 +802,51 @@ class SextantViewModel(
         locationTracker.start()
     }
 
+    fun samplePoseAtTimestampNs(targetTimestampNs: Long) =
+        sensorEngine.samplePoseAtTimestampNs(targetTimestampNs)
+
+    fun currentBurstSample(): BurstImuSample = sensorEngine.currentBurstSample()
+
+    fun setDeviceCapabilities(report: DeviceCapabilityReport) {
+        _deviceCapabilities.value = report
+    }
+
+    fun cancelAbaSequence() {
+        val history = _abaState.value.recentDeltaFlipHistoryArcMin
+        val pts = if (settings.value.abaFlipPoints == 2) 2 else 3
+        _abaState.value = AbaSequenceUiState(
+            targetPoints = pts,
+            pendingRollPrompt = null,
+            recentDeltaFlipHistoryArcMin = history
+        )
+        val label = if (pts == 2) "A–B 2-pt" else "A–B–A 3-pt"
+        _statusBanner.value = "$label sequence reset. Ready for Shot A (upright 0°)."
+    }
+
+    /**
+     * Closes the roll-flip instruction popup after Shot A (flip 180°) or Shot B (right upright).
+     * When [autoDetected] is true, the phone already reached the target orientation.
+     */
+    fun dismissRollPrompt(autoDetected: Boolean = false) {
+        val prompt = _abaState.value.pendingRollPrompt ?: return
+        _abaState.value = _abaState.value.copy(pendingRollPrompt = null)
+        if (autoDetected) {
+            _statusBanner.value = when (prompt) {
+                AbaStep.SHOT_B -> "180° flip detected — center target and tap Shoot B."
+                AbaStep.SHOT_A_PRIME -> "Phone upright detected — center target and tap Shoot A'."
+                AbaStep.SHOT_A -> _statusBanner.value
+            }
+        }
+    }
+
+    fun dismissAbaRejection() {
+        _abaState.value = _abaState.value.copy(lastRejectionMessage = null)
+    }
+
+    fun dismissPendingIdentifySight() {
+        _pendingIdentifySight.value = null
+    }
+
     fun updateCameraVerticalFov(fovDeg: Double) {
         val clamped = fovDeg.coerceIn(20.0, 110.0)
         if (kotlin.math.abs(_cameraVerticalFovDeg.value - clamped) > 0.2) {
@@ -561,6 +855,7 @@ class SextantViewModel(
     }
 
     fun selectBody(body: CelestialBody) {
+        _autoSelectClosest.value = false
         _selectedBody.value = body
         if (!body.hasDiskLimb) {
             _selectedLimb.value = ObservedLimb.CENTER
@@ -766,13 +1061,17 @@ class SextantViewModel(
     }
 
     /**
-     * One-tap camera alignment:
-     * Point at a star, planet, Moon, or filtered Sun, and we average 10 quick readings
-     * over 1 second to cancel out both lens tilt error (IE) and compass offset.
+     * Unified alignment entry point for 1-Body, 2-Body, and 3-Body modes.
+     * - 1-Body: trims IE while optionally keeping the saved N/E tilt plane, or resets tilt to 0.
+     * - 2-Body: computes lunar-style S1↔S2 separation check; either verifies/trims against saved
+     *   tilt or fits a 1D tilt along the S1↔S2 axis when separated >= 45°.
+     * - 3-Body: fits full 360° (IE, tiltN, tiltE) plane + all 3 pairwise separation checks.
      */
-    fun calibrateOnKnownTarget(
+    fun recordAlignPoint(
         body: CelestialBody,
-        limb: ObservedLimb
+        limb: ObservedLimb,
+        mode: AlignMode,
+        keepTilt: Boolean
     ) {
         if (_burstCapture.value.capturing) return
         val effectiveLimb = if (body.hasDiskLimb) limb else ObservedLimb.CENTER
@@ -780,104 +1079,341 @@ class SextantViewModel(
         selectLimb(effectiveLimb)
 
         viewModelScope.launch {
-            val totalSamples = 10
-            val altSamples = mutableListOf<Double>()
-            val azSinSamples = mutableListOf<Double>()
-            val azCosSamples = mutableListOf<Double>()
-            val startEpoch = System.currentTimeMillis()
             val prefs = settings.value
+            val phoneLoc = locationTracker.locationState.value
             val limbTag = if (body.hasDiskLimb) " (${effectiveLimb.label(prefs.almanacStandard)})" else ""
+            val currentPoints = if (_threeStarAlignPoints.value.size >= mode.count) {
+                emptyList()
+            } else {
+                _threeStarAlignPoints.value
+            }
+            val nextIdx = currentPoints.size + 1
+            val labelPrefix = if (mode == AlignMode.ONE_BODY) {
+                if (keepTilt) "Trim IE" else "Align"
+            } else {
+                "Align $nextIdx/${mode.count}"
+            }
 
-            _burstCapture.value = BurstCaptureState(
-                capturing = true,
-                progress = 0f,
-                sampleCount = 0,
-                label = "Aligning ${body.displayName(prefs.almanacStandard)}$limbTag…"
-            )
             try {
-                for (i in 1..totalSamples) {
-                    val snap = sensorEngine.telemetry.value
-                    altSamples += (snap.dampenedAltitudeDeg + _micrometerTrimDeg.value).coerceIn(-89.5, 89.5)
-                    val azRad = snap.azimuthDeg * (PI / 180.0)
-                    azSinSamples += sin(azRad)
-                    azCosSamples += cos(azRad)
-                    _burstCapture.value = BurstCaptureState(
-                        capturing = true,
-                        progress = i.toFloat() / totalSamples.toFloat(),
-                        sampleCount = i,
-                        label = "Aligning ${body.displayName(prefs.almanacStandard)}$limbTag…"
-                    )
-                    delay(100L)
-                }
-
-                val midEpoch = (startEpoch + System.currentTimeMillis()) / 2L
-                val measuredHsDeg = altSamples.average()
-                val measuredUnbiasedAzDeg = BackCameraOrientationMath.normalizeAzimuth(
-                    atan2(azSinSamples.average(), azCosSamples.average()) * (180.0 / PI)
-                )
-
-                val phoneLoc = locationTracker.locationState.value
-                val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
-                val refLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
-
-                val ephemeris = AlmanacEngine.computeEphemeris(body, midEpoch, prefs.almanacStandard)
-                val (_, trueHcDeg, trueZnDeg) = CelestialFixSolver.computeHcAndZn(
-                    latDeg = refLat,
-                    lonDeg = refLon,
-                    ghaDeg = ephemeris.ghaDeg,
-                    decDeg = ephemeris.decDeg
-                )
-
-                val solvedIeArcMin = AlmanacEngine.solveIndexErrorForKnownTarget(
-                    measuredHsDeg = measuredHsDeg,
-                    trueHcDeg = trueHcDeg,
+                val sample = sampleAlignObservation(
+                    body = body,
                     limb = effectiveLimb,
-                    ephemeris = ephemeris,
-                    standard = prefs.almanacStandard,
-                    heightOfEyeMeters = 0.0,
-                    artificialHorizon = true,
-                    temperatureCelsius = prefs.temperatureCelsius,
-                    pressureHpa = prefs.pressureHpa,
-                    observerLatDeg = refLat,
-                    observerElevationMeters = prefs.observerElevationMeters
+                    prefs = prefs,
+                    phoneLoc = phoneLoc,
+                    labelPrefix = "$labelPrefix: ${body.displayName(prefs.almanacStandard)}$limbTag"
                 )
-                val solvedAzBiasDeg = BackCameraOrientationMath.wrapSignedDegrees(
-                    trueZnDeg - measuredUnbiasedAzDeg
-                )
-
-                preferencesRepository.updateSettings {
-                    it.copy(
-                        indexErrorArcMin = solvedIeArcMin,
-                        azimuthBiasDeg = solvedAzBiasDeg,
-                        isOpticallyCalibrated = true
-                    )
+                val newObs = sample.observation
+                val locTag = if (phoneLoc.available) {
+                    String.format(Locale.US, "GPS ±%.0fm", phoneLoc.accuracyMeters)
+                } else {
+                    "DR fallback — check Lat/Lon!"
                 }
+                val lockTag = if (sample.usedOpticalFrames >= 4) " [Locked]" else ""
 
-                _statusBanner.value = String.format(
-                    Locale.US,
-                    "Aligned to %s%s • IE %+.1f' • Compass %+.1f° (Labels only)",
-                    body.displayName(prefs.almanacStandard),
-                    limbTag,
-                    solvedIeArcMin,
-                    solvedAzBiasDeg
-                )
+                when (mode) {
+                    AlignMode.ONE_BODY -> {
+                        val sol = ThreeStarAlignSolver.solveOneBody(
+                            obs = newObs,
+                            existingIeArcMin = prefs.indexErrorArcMin,
+                            existingTiltNorthArcMin = prefs.tiltNorthArcMin,
+                            existingTiltEastArcMin = prefs.tiltEastArcMin,
+                            keepTilt = keepTilt
+                        )
+                        _micrometerTrimDeg.value = 0.0
+                        _threeStarAlignPoints.value = listOf(newObs)
+                        _lastOneBodySolution.value = sol
+                        _lastTwoBodySolution.value = null
+                        _lastThreeStarSolution.value = null
+                        preferencesRepository.updateSettings {
+                            it.copy(
+                                indexErrorArcMin = sol.indexErrorArcMin,
+                                tiltNorthArcMin = sol.tiltNorthArcMin,
+                                tiltEastArcMin = sol.tiltEastArcMin,
+                                azimuthBiasDeg = sol.azimuthBiasDeg,
+                                isOpticallyCalibrated = true
+                            )
+                        }
+                        val tiltTag = if (sol.keptExistingTilt) " (tilt kept)" else ""
+                        val hugeIeWarn = if (kotlin.math.abs(sol.indexErrorArcMin) > 120.0) " • CHECK TARGET" else ""
+                        val largeArWarn = if (kotlin.math.abs(sol.azimuthBiasDeg) > 12.0) " • LARGE AR SHIFT" else ""
+                        _statusBanner.value = String.format(
+                            Locale.US,
+                            "%s%s%s • IE %+.1f'%s • AR %+.1f° • %s%s%s",
+                            newObs.bodyName,
+                            limbTag,
+                            lockTag,
+                            sol.indexErrorArcMin,
+                            tiltTag,
+                            sol.azimuthBiasDeg,
+                            locTag,
+                            hugeIeWarn,
+                            largeArWarn
+                        )
+                    }
+
+                    AlignMode.TWO_BODY -> {
+                        val updated = currentPoints + newObs
+                        _threeStarAlignPoints.value = updated
+                        _lastOneBodySolution.value = null
+                        _lastThreeStarSolution.value = null
+                        if (updated.size < 2) {
+                            _lastTwoBodySolution.value = null
+                            _statusBanner.value = String.format(
+                                Locale.US,
+                                "2-Body Align 1/2 (%s%s • res %+.1f') • %s",
+                                newObs.bodyName,
+                                lockTag,
+                                newObs.residualIeArcMin,
+                                locTag
+                            )
+                            return@launch
+                        }
+                        val sol = ThreeStarAlignSolver.solveTwoBodies(
+                            observations = updated,
+                            existingIeArcMin = prefs.indexErrorArcMin,
+                            existingTiltNorthArcMin = prefs.tiltNorthArcMin,
+                            existingTiltEastArcMin = prefs.tiltEastArcMin,
+                            keepTilt = keepTilt
+                        )
+                        _lastTwoBodySolution.value = sol
+                        _micrometerTrimDeg.value = 0.0
+                        preferencesRepository.updateSettings {
+                            it.copy(
+                                indexErrorArcMin = sol.indexErrorArcMin,
+                                tiltNorthArcMin = sol.tiltNorthArcMin,
+                                tiltEastArcMin = sol.tiltEastArcMin,
+                                azimuthBiasDeg = sol.azimuthBiasDeg,
+                                isOpticallyCalibrated = true
+                            )
+                        }
+                        val largeArWarn = if (kotlin.math.abs(sol.azimuthBiasDeg) > 12.0) " • LARGE AR SHIFT" else ""
+                        _statusBanner.value = String.format(
+                            Locale.US,
+                            "2-Body Align: IE %+.1f' • AR %+.1f° • S1↔S2 Δ%+.2f° • spread %.1f'%s",
+                            sol.indexErrorArcMin,
+                            sol.azimuthBiasDeg,
+                            sol.pairCheck.errorDeg,
+                            sol.residualSpreadArcMin,
+                            largeArWarn
+                        )
+                    }
+
+                    AlignMode.THREE_BODY -> {
+                        val updated = currentPoints + newObs
+                        _threeStarAlignPoints.value = updated
+                        _lastOneBodySolution.value = null
+                        _lastTwoBodySolution.value = null
+                        if (updated.size < 3) {
+                            _lastThreeStarSolution.value = null
+                            val sepHint = if (updated.size == 2) {
+                                val mSep = ThreeStarAlignSolver.sphericalSeparationDeg(
+                                    updated[0].measuredAltDeg, updated[0].measuredAzDeg,
+                                    updated[1].measuredAltDeg, updated[1].measuredAzDeg
+                                )
+                                val tSep = ThreeStarAlignSolver.sphericalSeparationDeg(
+                                    updated[0].trueApparentAltDeg, updated[0].trueZnDeg,
+                                    updated[1].trueApparentAltDeg, updated[1].trueZnDeg
+                                )
+                                String.format(Locale.US, " • S1↔S2 Δ%+.2f°", mSep - tSep)
+                            } else ""
+                            _statusBanner.value = String.format(
+                                Locale.US,
+                                "3-Body Align %d/3 (%s%s • res %+.1f')%s",
+                                updated.size,
+                                newObs.bodyName,
+                                lockTag,
+                                newObs.residualIeArcMin,
+                                sepHint
+                            )
+                            return@launch
+                        }
+                        val solution = ThreeStarAlignSolver.solve(updated)
+                        _lastThreeStarSolution.value = solution
+                        _micrometerTrimDeg.value = 0.0
+                        preferencesRepository.updateSettings {
+                            it.copy(
+                                indexErrorArcMin = solution.indexErrorArcMin,
+                                tiltNorthArcMin = solution.tiltNorthArcMin,
+                                tiltEastArcMin = solution.tiltEastArcMin,
+                                azimuthBiasDeg = solution.azimuthBiasDeg,
+                                isOpticallyCalibrated = true
+                            )
+                        }
+                        val tiltSummary = if (solution.tiltPlaneSolved) {
+                            String.format(Locale.US, "N%+.1f' E%+.1f'", solution.tiltNorthArcMin, solution.tiltEastArcMin)
+                        } else {
+                            "mean IE (low spread)"
+                        }
+                        val largeArWarn = if (kotlin.math.abs(solution.azimuthBiasDeg) > 12.0) " • LARGE AR SHIFT" else ""
+                        _statusBanner.value = String.format(
+                            Locale.US,
+                            "3-Body Align: IE %+.1f' • AR %+.1f° • %s • max sep err %.2f°%s",
+                            solution.indexErrorArcMin,
+                            solution.azimuthBiasDeg,
+                            tiltSummary,
+                            solution.maxPairSeparationErrorDeg,
+                            largeArWarn
+                        )
+                    }
+                }
             } finally {
                 _burstCapture.value = BurstCaptureState()
             }
         }
     }
 
+    private data class SampledAlignResult(
+        val observation: AlignStarObservation,
+        val usedOpticalFrames: Int
+    )
+
+    private suspend fun sampleAlignObservation(
+        body: CelestialBody,
+        limb: ObservedLimb,
+        prefs: SextantSettings,
+        phoneLoc: PhoneLocationState,
+        labelPrefix: String
+    ): SampledAlignResult {
+        val totalSamples = 10
+        val altSamples = mutableListOf<Double>()
+        val azDegSamples = mutableListOf<Double>()
+        val startEpoch = System.currentTimeMillis()
+        val useOpticalLock = _opticalLockState.value.enabled
+        var usedOpticalFrames = 0
+
+        _burstCapture.value = BurstCaptureState(
+            capturing = true,
+            progress = 0f,
+            sampleCount = 0,
+            label = "$labelPrefix…"
+        )
+
+        if (useOpticalLock) {
+            val deadlineMs = startEpoch + 1800L
+            var lastFrameTs = -1L
+            while (altSamples.size < totalSamples && System.currentTimeMillis() < deadlineMs) {
+                val nowMs = System.currentTimeMillis()
+                val lock = _opticalLockState.value
+                val isFresh = (nowMs - lock.timestampMs) in 0L..350L
+                if (lock.enabled && lock.isLocked && isFresh && !lock.frameRejectedFastMotion && lock.confidence >= 0.2f && lock.timestampMs > lastFrameTs) {
+                    lastFrameTs = lock.timestampMs
+                    altSamples += lock.compensatedAltDeg.coerceIn(-89.5, 89.5)
+                    azDegSamples += lock.compensatedAzDeg
+                    usedOpticalFrames = altSamples.size
+                    _burstCapture.value = BurstCaptureState(
+                        capturing = true,
+                        progress = usedOpticalFrames.toFloat() / totalSamples.toFloat(),
+                        sampleCount = usedOpticalFrames,
+                        label = "$labelPrefix (Locked)…"
+                    )
+                }
+                delay(40L)
+            }
+        }
+
+        if (usedOpticalFrames < 4) {
+            altSamples.clear()
+            azDegSamples.clear()
+            usedOpticalFrames = 0
+            for (i in 1..totalSamples) {
+                val snap = sensorEngine.telemetry.value
+                altSamples += (snap.fusedAltitudeDeg + _micrometerTrimDeg.value).coerceIn(-89.5, 89.5)
+                azDegSamples += snap.fusedAzimuthDeg
+                _burstCapture.value = BurstCaptureState(
+                    capturing = true,
+                    progress = i.toFloat() / totalSamples.toFloat(),
+                    sampleCount = i,
+                    label = "$labelPrefix…"
+                )
+                delay(100L)
+            }
+        }
+
+        val midEpoch = (startEpoch + System.currentTimeMillis()) / 2L
+        val measuredHsDeg = trimmedMean(altSamples)
+        val measuredUnbiasedAzDeg = trimmedCircularMeanDeg(azDegSamples)
+
+        val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
+        val refLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
+
+        val ephemeris = AlmanacEngine.computeEphemeris(body, midEpoch, prefs.almanacStandard)
+        val (_, trueHcDeg, trueZnDeg) = CelestialFixSolver.computeHcAndZn(
+            latDeg = refLat,
+            lonDeg = refLon,
+            ghaDeg = ephemeris.ghaDeg,
+            decDeg = ephemeris.decDeg
+        )
+        val trueApparentAltDeg = AlmanacEngine.apparentSkyAltitudeDeg(
+            hcDeg = trueHcDeg,
+            ephemeris = ephemeris,
+            standard = prefs.almanacStandard,
+            temperatureCelsius = prefs.temperatureCelsius,
+            pressureHpa = prefs.pressureHpa,
+            observerLatDeg = refLat,
+            observerElevationMeters = prefs.observerElevationMeters
+        )
+        val residualIeArcMin = AlmanacEngine.solveIndexErrorForKnownTarget(
+            measuredHsDeg = measuredHsDeg,
+            trueHcDeg = trueHcDeg,
+            limb = limb,
+            ephemeris = ephemeris,
+            standard = prefs.almanacStandard,
+            heightOfEyeMeters = 0.0,
+            artificialHorizon = true,
+            temperatureCelsius = prefs.temperatureCelsius,
+            pressureHpa = prefs.pressureHpa,
+            observerLatDeg = refLat,
+            observerElevationMeters = prefs.observerElevationMeters
+        )
+
+        return SampledAlignResult(
+            observation = AlignStarObservation(
+                bodyId = body.id,
+                bodyName = body.displayName(prefs.almanacStandard),
+                trueApparentAltDeg = trueApparentAltDeg,
+                trueZnDeg = trueZnDeg,
+                measuredAltDeg = measuredHsDeg,
+                measuredAzDeg = measuredUnbiasedAzDeg,
+                residualIeArcMin = residualIeArcMin
+            ),
+            usedOpticalFrames = usedOpticalFrames
+        )
+    }
+
+    fun clearThreeStarAlign() {
+        _threeStarAlignPoints.value = emptyList()
+        _lastOneBodySolution.value = null
+        _lastTwoBodySolution.value = null
+        _lastThreeStarSolution.value = null
+    }
+
+    // Clears only the horizontal AR compass shift so you can fix a bad azimuth offset without losing IE or tilt.
+    fun resetAzimuthBias() {
+        viewModelScope.launch {
+            preferencesRepository.updateSettings {
+                it.copy(azimuthBiasDeg = 0.0)
+            }
+            _statusBanner.value = "AR compass shift cleared to 0.0° (IE and horizon tilt kept)."
+        }
+    }
+
     fun resetOpticalCalibration() {
         _micrometerTrimDeg.value = 0.0
+        _threeStarAlignPoints.value = emptyList()
+        _lastOneBodySolution.value = null
+        _lastTwoBodySolution.value = null
+        _lastThreeStarSolution.value = null
         viewModelScope.launch {
             preferencesRepository.updateSettings {
                 it.copy(
                     indexErrorArcMin = 0.0,
+                    tiltNorthArcMin = 0.0,
+                    tiltEastArcMin = 0.0,
                     azimuthBiasDeg = 0.0,
                     isOpticallyCalibrated = false
                 )
             }
-            _statusBanner.value = "Optical calibration reset (IE 0.0' • Compass Bias 0.0°)."
+            _statusBanner.value = "Optical calibration reset (IE 0.0' • Tilt 0.0' • AR 0.0°)."
         }
     }
 
@@ -905,63 +1441,693 @@ class SextantViewModel(
         _statusBanner.value = null
     }
 
-    fun toggleOpticalLock() {
-        val next = !_opticalLockState.value.enabled
-        _opticalLockState.value = OpticalLockState(enabled = next)
-        _statusBanner.value = if (next) {
-            "Optical Lock ON: place a bright star or planet inside the reticle and tap Shoot. Hand sway is compensated frame-by-frame."
-        } else {
-            "Optical Lock OFF: using standard damped sensor capture."
-        }
-    }
-
+    // Always keep optical lock enabled automatically: bring the target into the reticle and tap Shoot.
     fun onOpticalLockFrame(frame: OpticalLockState) {
-        if (!_opticalLockState.value.enabled) return
         _opticalLockState.value = frame.copy(enabled = true)
     }
 
     /**
-     * Finds whichever star or planet sits closest inside the aiming ring
-     * and shoots a calm sight for it right away.
+     * Turns live "Closest" mode ON or OFF without locking onto a specific star.
+     * While ON, whichever body sits closest inside the aiming ring at the moment
+     * you press Shoot is the one that gets sighted.
      */
-    fun captureClosestInHudCircle(zoomRatio: Float, lockedBodyId: String? = null) {
+    fun toggleAutoSelectClosest() {
         if (_burstCapture.value.capturing) return
-        if (!lockedBodyId.isNullOrBlank()) {
-            val lockedBody = AlmanacEngine.bodyById(lockedBodyId)
-            selectBody(lockedBody)
-            captureDampedSight(overrideBody = lockedBody)
+        val next = !_autoSelectClosest.value
+        _autoSelectClosest.value = next
+        val actionLabel = "Shoot"
+        _statusBanner.value = if (next) {
+            "Closest mode ON — aim a body inside the ring and tap $actionLabel. The nearest star at that moment will be sighted."
+        } else {
+            val std = settings.value.almanacStandard
+            "Closest mode OFF — target set to ${_selectedBody.value.displayName(std)}."
+        }
+    }
+
+    /**
+     * Captures either the chosen target, or (when Closest mode is ON) whichever
+     * body is nearest inside the aiming ring right when the button is triggered.
+     * Keeps Closest mode ON after the shot so you can keep moving to the next star.
+     */
+    fun captureActiveTarget(
+        zoomRatio: Float,
+        triggeredClosestId: String? = null,
+        ringRadiusDeg: Double? = null
+    ) {
+        if (_burstCapture.value.capturing) return
+        val prefs = settings.value
+
+        // If mid-way through an A–B / A–B–A flip bracket, keep locked to Shot A's target/unidentified flag.
+        if (prefs.abaCaptureEnabled && _abaState.value.inProgress) {
+            val lockedIsUnid = _abaState.value.isUnidentified
+            val lockedBody = if (lockedIsUnid) null else _abaState.value.lockedBodyId?.let { AlmanacEngine.bodyById(it) }
+            if (lockedIsUnid) {
+                _unidentifiedFlashId.value = _unidentifiedFlashId.value + 1L
+            }
+            captureAbaStep(overrideBody = lockedBody, isUnidentified = lockedIsUnid)
             return
         }
 
-        val hudRadiusDeg = (liveState.value.cameraVerticalFovDeg * 0.14) / zoomRatio.coerceIn(1f, 12f)
-        val bodies = liveState.value.skyOverlayBodies
-        val closestInCircle = bodies
-            .filter { it.angularDistanceDeg <= hudRadiusDeg }
-            .minByOrNull { it.angularDistanceDeg }
-
-        if (closestInCircle != null) {
-            val matchedBody = AlmanacEngine.bodyById(closestInCircle.id)
-            selectBody(matchedBody)
-            captureDampedSight(overrideBody = matchedBody)
+        var isUnidentified = false
+        val targetBody: CelestialBody? = if (!_autoSelectClosest.value) {
+            _selectedBody.value
+        } else if (!triggeredClosestId.isNullOrBlank()) {
+            AlmanacEngine.bodyById(triggeredClosestId)
         } else {
-            val nearestOverall = bodies.minByOrNull { it.angularDistanceDeg }
-            _statusBanner.value = if (nearestOverall != null) {
-                "No object inside HUD ring (nearest is ${nearestOverall.displayName}, ${String.format(Locale.US, "%.1f°", nearestOverall.angularDistanceDeg)} away). Center target in the ring or tap its chip."
+            val hudRadiusDeg = ringRadiusDeg
+                ?: ((liveState.value.cameraVerticalFovDeg * CLOSEST_RING_FOV_FRACTION) / zoomRatio.coerceIn(1f, 12f))
+            val bodies = liveState.value.skyOverlayBodies
+            val closestInCircle = bodies
+                .filter { it.angularDistanceDeg <= hudRadiusDeg }
+                .minByOrNull { it.angularDistanceDeg }
+            if (closestInCircle != null) {
+                AlmanacEngine.bodyById(closestInCircle.id)
             } else {
-                "No celestial body currently inside the HUD ring."
+                // Allow sighting any object in the viewfinder even when missing from the Closest list.
+                isUnidentified = true
+                _unidentifiedFlashId.value = _unidentifiedFlashId.value + 1L
+                _statusBanner.value = "Object must be manually identified after sighting."
+                null
+            }
+        }
+
+        if (prefs.abaCaptureEnabled) {
+            captureAbaStep(overrideBody = targetBody, isUnidentified = isUnidentified)
+        } else {
+            captureDampedSight(overrideBody = targetBody, isUnidentified = isUnidentified)
+        }
+    }
+
+    /**
+     * Executes one stillness-gated burst shot of the A–B–A (0° -> 180° -> 0°) roll-flip bracket.
+     * - Shot A locks the celestial body, limb, and UTC start time.
+     * - Shot B requires the phone rolled ~180° around the camera optical axis.
+     * - Shot A' completes the bracket, checks the configurable window (default 60s),
+     *   cancels perpendicular accelerometer & boresight bias, scores HIGH/MEDIUM/LOW,
+     *   and saves the complete diagnostic record to Firestore.
+     */
+    fun captureAbaStep(
+        overrideBody: CelestialBody? = null,
+        isUnidentified: Boolean = false
+    ) {
+        if (_burstCapture.value.capturing) return
+        val prefs = settings.value
+        val curAba = _abaState.value
+        val nowMs = System.currentTimeMillis()
+
+        // If an in-progress bracket expired past the configured window, restart cleanly at Shot A.
+        val windowExpired = curAba.inProgress &&
+            curAba.startedAtEpochMs > 0L &&
+            (nowMs - curAba.startedAtEpochMs) > prefs.abaWindowSec * 1000L
+        val effectiveAba = if (windowExpired) {
+            AbaSequenceUiState(recentDeltaFlipHistoryArcMin = curAba.recentDeltaFlipHistoryArcMin)
+        } else {
+            curAba
+        }
+        if (windowExpired) {
+            _abaState.value = effectiveAba
+            _statusBanner.value = "Previous A–B–A exceeded ${prefs.abaWindowSec}s window — restarting at Shot A."
+        }
+
+        val step = effectiveAba.nextStep
+        val stepIsUnidentified = if (step == AbaStep.SHOT_A) {
+            isUnidentified
+        } else {
+            effectiveAba.isUnidentified || isUnidentified
+        }
+        val lockedBody = if (step == AbaStep.SHOT_A) {
+            overrideBody ?: _selectedBody.value
+        } else {
+            effectiveAba.lockedBodyId?.takeIf { !stepIsUnidentified }?.let { AlmanacEngine.bodyById(it) }
+                ?: overrideBody ?: _selectedBody.value
+        }
+        val lockedLimb = if (stepIsUnidentified) {
+            ObservedLimb.CENTER
+        } else if (step == AbaStep.SHOT_A) {
+            if (lockedBody.hasDiskLimb) _selectedLimb.value else ObservedLimb.CENTER
+        } else {
+            if (lockedBody.hasDiskLimb) (effectiveAba.lockedLimb ?: _selectedLimb.value) else ObservedLimb.CENTER
+        }
+        val config = StillnessGateConfig(
+            burstSampleCount = prefs.burstSampleCount,
+            accelThresholdMps2 = prefs.stillnessAccelThresholdMps2,
+            gyroThresholdRadPerSec = prefs.stillnessGyroThresholdRadPerSec,
+            minQuietSamples = 5,
+            abaWindowSec = prefs.abaWindowSec
+        )
+
+        // Check optical-axis roll alignment before starting the burst (warn if badly misaligned).
+        val liveRollDeg = sensorEngine.telemetry.value.opticalRollDeg
+        if (!LifeboatAccuracyMath.isRollAligned(liveRollDeg, step, config.rollToleranceDeg)) {
+            val err = LifeboatAccuracyMath.rollErrorFromTargetDeg(liveRollDeg, step.targetRollDeg)
+            val msg = String.format(
+                Locale.US,
+                "%s: roll is %+.0f° (need ~%.0f° ±%.0f°). Rotate phone around the lens axis.",
+                step.promptLabel,
+                liveRollDeg,
+                step.targetRollDeg,
+                config.rollToleranceDeg
+            )
+            _abaState.value = effectiveAba.copy(lastRejectionMessage = msg)
+            _statusBanner.value = msg + String.format(Locale.US, " (off by %+.0f°)", err)
+            return
+        }
+
+        val activeFix = activeFixState.value
+        val targetFixId = activeFix.selectedFixId
+        val targetFixLabel = activeFix.activeSession?.name ?: "Default Fix"
+        val bodyIdToSave = if (stepIsUnidentified) UNIDENTIFIED_BODY_ID else lockedBody.id
+        val bodyLabel = if (stepIsUnidentified) UNIDENTIFIED_BODY_NAME else lockedBody.displayName(prefs.almanacStandard)
+        val activeTargetPoints = if (step == AbaStep.SHOT_A) {
+            if (prefs.abaFlipPoints == 2) 2 else 3
+        } else {
+            if (effectiveAba.targetPoints == 2) 2 else 3
+        }
+
+        viewModelScope.launch {
+            _abaState.value = effectiveAba.copy(lastRejectionMessage = null)
+            val totalReadings = ThreeSightAverageHelper.REQUIRED_SHOTS
+            _burstCapture.value = BurstCaptureState(
+                capturing = true,
+                progress = 0f,
+                sampleCount = 0,
+                label = "${step.shortLabel} 1/$totalReadings: $bodyLabel (0/${config.burstSampleCount})…"
+            )
+            try {
+                val startEpoch = System.currentTimeMillis()
+                val eval = runThreeReadingStillnessBurst(
+                    config = config,
+                    labelPrefix = "${step.shortLabel}: $bodyLabel"
+                )
+                val midUtcEpochMs = (startEpoch + System.currentTimeMillis()) / 2L
+
+                if (!eval.passed) {
+                    val reason = eval.failureReason ?: "Stillness gate failed — hold steady and re-shoot ${step.shortLabel}."
+                    _abaState.value = _abaState.value.copy(lastRejectionMessage = reason)
+                    _statusBanner.value = "Re-shoot ${step.shortLabel}: $reason"
+                    return@launch
+                }
+
+                val shot = AbaShotResult(
+                    step = step,
+                    bodyId = bodyIdToSave,
+                    limbCode = lockedLimb.code,
+                    utcEpochMs = midUtcEpochMs,
+                    monotonicTimestampNs = eval.medianTimestampNs,
+                    thetaDeg = eval.meanAltitudeDeg,
+                    azimuthDeg = eval.meanAzimuthDeg,
+                    opticalRollDeg = eval.meanOpticalRollDeg,
+                    sigmaArcMin = eval.sigmaArcMin,
+                    quietSamples = eval.quietSamples,
+                    totalSamples = eval.totalSamples,
+                    usedOpticalFrames = eval.usedOpticalFrames,
+                    passedStillness = eval.passed
+                )
+
+                when (step) {
+                    AbaStep.SHOT_A -> {
+                        _abaState.value = effectiveAba.copy(
+                            nextStep = AbaStep.SHOT_B,
+                            targetPoints = activeTargetPoints,
+                            lockedBodyId = bodyIdToSave,
+                            lockedBodyName = bodyLabel,
+                            lockedLimb = lockedLimb,
+                            shotA = shot,
+                            shotB = null,
+                            startedAtEpochMs = midUtcEpochMs,
+                            lastRejectionMessage = null,
+                            pendingRollPrompt = AbaStep.SHOT_B,
+                            isUnidentified = stepIsUnidentified
+                        )
+                        val nextHint = if (activeTargetPoints == 2) {
+                            "Flip 180° for Shot B to average & log to $targetFixLabel."
+                        } else {
+                            "Flip 180° around lens for Shot B (2 of 3)."
+                        }
+                        _statusBanner.value = String.format(
+                            Locale.US,
+                            "Shot A 3× avg OK (%.2f° • σ %.1f' • spread %.1f' • %d/%d quiet). %s",
+                            shot.thetaDeg,
+                            shot.sigmaArcMin,
+                            eval.spreadArcMin,
+                            shot.quietSamples,
+                            shot.totalSamples,
+                            nextHint
+                        )
+                    }
+
+                    AbaStep.SHOT_B -> {
+                        val shotA = effectiveAba.shotA
+                        if (activeTargetPoints == 2 && shotA != null) {
+                            // 2-point A–B flip complete: average A & B and log straight into the selected fix.
+                            val abReduction = LifeboatAccuracyMath.reduceAbSequence(
+                                shotA = shotA,
+                                shotB = shot,
+                                windowSec = prefs.abaWindowSec,
+                                recentDeltaFlipArcMinHistory = effectiveAba.recentDeltaFlipHistoryArcMin
+                            )
+                            val phoneLoc = locationTracker.locationState.value
+                            val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
+                            val refLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
+                            val record = if (stepIsUnidentified) {
+                                val avgAz = BackCameraOrientationMath.normalizeAzimuth(
+                                    trimmedCircularMeanDeg(listOf(shotA.azimuthDeg, shot.azimuthDeg), trimFraction = 0.0) +
+                                        prefs.azimuthBiasDeg
+                                )
+                                val altClamped = abReduction.thetaMidDeg.coerceIn(-10.0, 95.0)
+                                val autoNote = String.format(
+                                    Locale.US,
+                                    "NEEDS ID • A–B 2-pt (3×/flip) %s • θA %.2f° θB %.2f° • Δflip %+.1f' • σ %.1f'",
+                                    abReduction.confidenceTier.code,
+                                    shotA.thetaDeg,
+                                    shot.thetaDeg,
+                                    abReduction.deltaFlipArcMin,
+                                    abReduction.combinedSigmaArcMin
+                                )
+                                SightRecord(
+                                    userId = currentUserId,
+                                    fixId = targetFixId,
+                                    bodyId = UNIDENTIFIED_BODY_ID,
+                                    bodyName = UNIDENTIFIED_BODY_NAME,
+                                    limb = ObservedLimb.CENTER.code,
+                                    almanacStandard = prefs.almanacStandard.code,
+                                    observedAtEpochMs = abReduction.tMidEpochMs,
+                                    sextantAltDeg = altClamped,
+                                    observedAltDeg = altClamped,
+                                    azimuthDeg = avgAz,
+                                    phoneLat = refLat,
+                                    phoneLon = refLon,
+                                    phoneLocationAvailable = phoneLoc.available,
+                                    ghaDeg = 0.0,
+                                    decDeg = 0.0,
+                                    dampingTauSec = prefs.dampingTauSec,
+                                    jitterArcMin = abReduction.combinedSigmaArcMin,
+                                    includedInFix = false,
+                                    notes = autoNote.take(200),
+                                    captureMode = "ABA",
+                                    confidenceTier = abReduction.confidenceTier.code,
+                                    thetaADeg = shotA.thetaDeg,
+                                    thetaBDeg = shot.thetaDeg,
+                                    thetaAPrimeDeg = null,
+                                    deltaFlipArcMin = abReduction.deltaFlipArcMin,
+                                    driftAAArcMin = null,
+                                    sigmaArcMin = abReduction.combinedSigmaArcMin,
+                                    quietSamples = abReduction.totalQuietSamples,
+                                    tMidEpochMs = abReduction.tMidEpochMs
+                                )
+                            } else {
+                                val ephemeris = AlmanacEngine.computeEphemeris(lockedBody, abReduction.tMidEpochMs, prefs.almanacStandard)
+                                val (_, _, calcZnDeg) = CelestialFixSolver.computeHcAndZn(
+                                    latDeg = refLat,
+                                    lonDeg = refLon,
+                                    ghaDeg = ephemeris.ghaDeg,
+                                    decDeg = ephemeris.decDeg
+                                )
+                                val correction = AlmanacEngine.correctAltitude(
+                                    sextantAltDeg = abReduction.thetaMidDeg,
+                                    limb = lockedLimb,
+                                    ephemeris = ephemeris,
+                                    standard = prefs.almanacStandard,
+                                    indexErrorArcMin = prefs.effectiveIndexErrorArcMin(calcZnDeg),
+                                    heightOfEyeMeters = 0.0,
+                                    artificialHorizon = true,
+                                    temperatureCelsius = prefs.temperatureCelsius,
+                                    pressureHpa = prefs.pressureHpa,
+                                    observerLatDeg = refLat,
+                                    observerElevationMeters = prefs.observerElevationMeters
+                                )
+                                val autoNote = String.format(
+                                    Locale.US,
+                                    "A–B 2-pt (3×/flip) %s • θA %.2f° θB %.2f° • Δflip %+.1f' • σ %.1f' • %s",
+                                    abReduction.confidenceTier.code,
+                                    shotA.thetaDeg,
+                                    shot.thetaDeg,
+                                    abReduction.deltaFlipArcMin,
+                                    abReduction.combinedSigmaArcMin,
+                                    abReduction.qualityReason
+                                )
+                                SightRecord(
+                                    userId = currentUserId,
+                                    fixId = targetFixId,
+                                    bodyId = lockedBody.id,
+                                    bodyName = bodyLabel,
+                                    limb = lockedLimb.code,
+                                    almanacStandard = prefs.almanacStandard.code,
+                                    observedAtEpochMs = abReduction.tMidEpochMs,
+                                    sextantAltDeg = correction.apparentAltDeg,
+                                    observedAltDeg = correction.observedAltDeg,
+                                    azimuthDeg = calcZnDeg,
+                                    phoneLat = refLat,
+                                    phoneLon = refLon,
+                                    phoneLocationAvailable = phoneLoc.available,
+                                    ghaDeg = ephemeris.ghaDeg,
+                                    decDeg = ephemeris.decDeg,
+                                    dampingTauSec = prefs.dampingTauSec,
+                                    jitterArcMin = abReduction.combinedSigmaArcMin,
+                                    includedInFix = true,
+                                    notes = autoNote.take(200),
+                                    captureMode = "ABA",
+                                    confidenceTier = abReduction.confidenceTier.code,
+                                    thetaADeg = shotA.thetaDeg,
+                                    thetaBDeg = shot.thetaDeg,
+                                    thetaAPrimeDeg = null,
+                                    deltaFlipArcMin = abReduction.deltaFlipArcMin,
+                                    driftAAArcMin = null,
+                                    sigmaArcMin = abReduction.combinedSigmaArcMin,
+                                    quietSamples = abReduction.totalQuietSamples,
+                                    tMidEpochMs = abReduction.tMidEpochMs
+                                )
+                            }
+                            val saveResult = sightRepository.saveSightWithStatus(record)
+                            val nextHistory = (effectiveAba.recentDeltaFlipHistoryArcMin + abReduction.deltaFlipArcMin).takeLast(8)
+                            _abaState.value = AbaSequenceUiState(
+                                targetPoints = 2,
+                                recentDeltaFlipHistoryArcMin = nextHistory
+                            )
+                            if (saveResult.isSuccess) {
+                                val savedId = saveResult.getOrNull()?.id.orEmpty()
+                                val syncSuffix = if (saveResult.getOrNull()?.syncedToServer == false) " (queued offline)" else ""
+                                if (stepIsUnidentified) {
+                                    _pendingIdentifySight.value = record.copy(id = savedId)
+                                    _statusBanner.value = "Unidentified A–B sight saved$syncSuffix — select the object you sighted."
+                                } else {
+                                    _statusBanner.value = String.format(
+                                        Locale.US,
+                                        "[%s] A–B 2-pt logged to %s%s: %s Ho %s • σ %.1f' • Δflip %+.1f'",
+                                        abReduction.confidenceTier.displayLabel,
+                                        targetFixLabel,
+                                        syncSuffix,
+                                        bodyLabel,
+                                        AlmanacEngine.formatDegMin(record.observedAltDeg),
+                                        abReduction.combinedSigmaArcMin,
+                                        abReduction.deltaFlipArcMin
+                                    )
+                                }
+                            } else {
+                                _statusBanner.value = "Could not save A–B sight: ${saveResult.exceptionOrNull()?.localizedMessage ?: "Unknown error"}"
+                            }
+                        } else {
+                            _abaState.value = effectiveAba.copy(
+                                nextStep = AbaStep.SHOT_A_PRIME,
+                                shotB = shot,
+                                lastRejectionMessage = null,
+                                pendingRollPrompt = AbaStep.SHOT_A_PRIME
+                            )
+                            val flipHint = if (shotA != null) {
+                                String.format(Locale.US, " • Δflip %+.1f'", (shotA.thetaDeg - shot.thetaDeg) * 30.0)
+                            } else ""
+                            _statusBanner.value = String.format(
+                                Locale.US,
+                                "Shot B 3× avg OK (%.2f° • σ %.1f' • spread %.1f'%s). Return upright (0°) for Shot A' to log to %s.",
+                                shot.thetaDeg,
+                                shot.sigmaArcMin,
+                                eval.spreadArcMin,
+                                flipHint,
+                                targetFixLabel
+                            )
+                        }
+                    }
+
+                    AbaStep.SHOT_A_PRIME -> {
+                        val shotA = effectiveAba.shotA ?: return@launch
+                        val shotB = effectiveAba.shotB ?: return@launch
+                        val reduction = LifeboatAccuracyMath.reduceAbaSequence(
+                            shotA = shotA,
+                            shotB = shotB,
+                            shotAPrime = shot,
+                            windowSec = prefs.abaWindowSec,
+                            recentDeltaFlipArcMinHistory = effectiveAba.recentDeltaFlipHistoryArcMin
+                        )
+                        val phoneLoc = locationTracker.locationState.value
+                        val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
+                        val refLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
+                        val record = if (stepIsUnidentified) {
+                            val avgAz = BackCameraOrientationMath.normalizeAzimuth(
+                                trimmedCircularMeanDeg(
+                                    listOf(shotA.azimuthDeg, shotB.azimuthDeg, shot.azimuthDeg),
+                                    trimFraction = 0.0
+                                ) + prefs.azimuthBiasDeg
+                            )
+                            val altClamped = reduction.thetaMidDeg.coerceIn(-10.0, 95.0)
+                            val autoNote = String.format(
+                                Locale.US,
+                                "NEEDS ID • A–B–A (3×/flip) %s • θA %.2f° θB %.2f° θA' %.2f° • Δflip %+.1f' • drift %+.1f'",
+                                reduction.confidenceTier.code,
+                                shotA.thetaDeg,
+                                shotB.thetaDeg,
+                                shot.thetaDeg,
+                                reduction.deltaFlipArcMin,
+                                reduction.driftAAArcMin
+                            )
+                            SightRecord(
+                                userId = currentUserId,
+                                fixId = targetFixId,
+                                bodyId = UNIDENTIFIED_BODY_ID,
+                                bodyName = UNIDENTIFIED_BODY_NAME,
+                                limb = ObservedLimb.CENTER.code,
+                                almanacStandard = prefs.almanacStandard.code,
+                                observedAtEpochMs = reduction.tMidEpochMs,
+                                sextantAltDeg = altClamped,
+                                observedAltDeg = altClamped,
+                                azimuthDeg = avgAz,
+                                phoneLat = refLat,
+                                phoneLon = refLon,
+                                phoneLocationAvailable = phoneLoc.available,
+                                ghaDeg = 0.0,
+                                decDeg = 0.0,
+                                dampingTauSec = prefs.dampingTauSec,
+                                jitterArcMin = reduction.combinedSigmaArcMin,
+                                includedInFix = false,
+                                notes = autoNote.take(200),
+                                captureMode = "ABA",
+                                confidenceTier = reduction.confidenceTier.code,
+                                thetaADeg = shotA.thetaDeg,
+                                thetaBDeg = shotB.thetaDeg,
+                                thetaAPrimeDeg = shot.thetaDeg,
+                                deltaFlipArcMin = reduction.deltaFlipArcMin,
+                                driftAAArcMin = reduction.driftAAArcMin,
+                                sigmaArcMin = reduction.combinedSigmaArcMin,
+                                quietSamples = reduction.totalQuietSamples,
+                                tMidEpochMs = reduction.tMidEpochMs
+                            )
+                        } else {
+                            val ephemeris = AlmanacEngine.computeEphemeris(lockedBody, reduction.tMidEpochMs, prefs.almanacStandard)
+                            val (_, _, calcZnDeg) = CelestialFixSolver.computeHcAndZn(
+                                latDeg = refLat,
+                                lonDeg = refLon,
+                                ghaDeg = ephemeris.ghaDeg,
+                                decDeg = ephemeris.decDeg
+                            )
+                            val correction = AlmanacEngine.correctAltitude(
+                                sextantAltDeg = reduction.thetaMidDeg,
+                                limb = lockedLimb,
+                                ephemeris = ephemeris,
+                                standard = prefs.almanacStandard,
+                                indexErrorArcMin = prefs.effectiveIndexErrorArcMin(calcZnDeg),
+                                heightOfEyeMeters = 0.0,
+                                artificialHorizon = true,
+                                temperatureCelsius = prefs.temperatureCelsius,
+                                pressureHpa = prefs.pressureHpa,
+                                observerLatDeg = refLat,
+                                observerElevationMeters = prefs.observerElevationMeters
+                            )
+                            val autoNote = String.format(
+                                Locale.US,
+                                "A–B–A (3×/flip) %s • θA %.2f° θB %.2f° θA' %.2f° • Δflip %+.1f' • drift %+.1f' • σ %.1f' • %s",
+                                reduction.confidenceTier.code,
+                                shotA.thetaDeg,
+                                shotB.thetaDeg,
+                                shot.thetaDeg,
+                                reduction.deltaFlipArcMin,
+                                reduction.driftAAArcMin,
+                                reduction.combinedSigmaArcMin,
+                                reduction.qualityReason
+                            )
+                            SightRecord(
+                                userId = currentUserId,
+                                fixId = targetFixId,
+                                bodyId = lockedBody.id,
+                                bodyName = bodyLabel,
+                                limb = lockedLimb.code,
+                                almanacStandard = prefs.almanacStandard.code,
+                                observedAtEpochMs = reduction.tMidEpochMs,
+                                sextantAltDeg = correction.apparentAltDeg,
+                                observedAltDeg = correction.observedAltDeg,
+                                azimuthDeg = calcZnDeg,
+                                phoneLat = refLat,
+                                phoneLon = refLon,
+                                phoneLocationAvailable = phoneLoc.available,
+                                ghaDeg = ephemeris.ghaDeg,
+                                decDeg = ephemeris.decDeg,
+                                dampingTauSec = prefs.dampingTauSec,
+                                jitterArcMin = reduction.combinedSigmaArcMin,
+                                includedInFix = true,
+                                notes = autoNote.take(200),
+                                captureMode = "ABA",
+                                confidenceTier = reduction.confidenceTier.code,
+                                thetaADeg = shotA.thetaDeg,
+                                thetaBDeg = shotB.thetaDeg,
+                                thetaAPrimeDeg = shot.thetaDeg,
+                                deltaFlipArcMin = reduction.deltaFlipArcMin,
+                                driftAAArcMin = reduction.driftAAArcMin,
+                                sigmaArcMin = reduction.combinedSigmaArcMin,
+                                quietSamples = reduction.totalQuietSamples,
+                                tMidEpochMs = reduction.tMidEpochMs
+                            )
+                        }
+                        val saveResult = sightRepository.saveSightWithStatus(record)
+                        val nextHistory = (effectiveAba.recentDeltaFlipHistoryArcMin + reduction.deltaFlipArcMin).takeLast(8)
+                        _abaState.value = AbaSequenceUiState(
+                            lastReduction = reduction,
+                            recentDeltaFlipHistoryArcMin = nextHistory
+                        )
+                        if (saveResult.isSuccess) {
+                            val savedId = saveResult.getOrNull()?.id.orEmpty()
+                            val syncSuffix = if (saveResult.getOrNull()?.syncedToServer == false) " (queued offline)" else ""
+                            if (stepIsUnidentified) {
+                                _pendingIdentifySight.value = record.copy(id = savedId)
+                                _statusBanner.value = "Unidentified A–B–A sight saved$syncSuffix — select the object you sighted."
+                            } else {
+                                val fixSuffix = " → $targetFixLabel"
+                                _statusBanner.value = String.format(
+                                    Locale.US,
+                                    "[%s] A–B–A 3-pt logged%s%s: %s Ho %s • σ %.1f' • Δflip %+.1f' • drift %+.1f'",
+                                    reduction.confidenceTier.displayLabel,
+                                    fixSuffix,
+                                    syncSuffix,
+                                    bodyLabel,
+                                    AlmanacEngine.formatDegMin(record.observedAltDeg),
+                                    reduction.combinedSigmaArcMin,
+                                    reduction.deltaFlipArcMin,
+                                    reduction.driftAAArcMin
+                                )
+                            }
+                        } else {
+                            _statusBanner.value = "Could not save A–B–A sight: ${saveResult.exceptionOrNull()?.localizedMessage ?: "Unknown error"}"
+                        }
+                    }
+                }
+            } finally {
+                _burstCapture.value = BurstCaptureState()
             }
         }
     }
 
     /**
-     * Takes a steady 20-sample sight (using Optical Lock frames if turned on,
-     * or smooth sensor readings otherwise), saves your GPS spot and Almanac math,
-     * and uploads the finished SightRecord to the cloud.
+     * Runs 3 consecutive stillness-gated bursts for one A–B–A 180° flip phase (Shot A, B, or A')
+     * and averages them into a single high-repeatability reading. Fails fast if any reading fails
+     * the stillness gate so the user can re-shoot immediately without waiting.
      */
-    fun captureDampedSight(notes: String = "", overrideBody: CelestialBody? = null) {
+    suspend fun runThreeReadingStillnessBurst(
+        config: StillnessGateConfig,
+        labelPrefix: String,
+        readingCount: Int = ThreeSightAverageHelper.REQUIRED_SHOTS
+    ): BurstEvaluationResult {
+        val totalReadings = readingCount.coerceAtLeast(1)
+        val results = mutableListOf<BurstEvaluationResult>()
+        for (readingIdx in 1..totalReadings) {
+            val reading = runStillnessGatedBurst(
+                config = config,
+                labelPrefix = labelPrefix,
+                readingIndex = readingIdx,
+                totalReadings = totalReadings
+            )
+            results += reading
+            if (!reading.passed) {
+                return LifeboatAccuracyMath.averageBurstEvaluations(
+                    evaluations = results,
+                    failedReadingIndex = readingIdx - 1
+                )
+            }
+        }
+        return LifeboatAccuracyMath.averageBurstEvaluations(results)
+    }
+
+    /**
+     * Collects [config.burstSampleCount] monotonic sensor samples (~1 second), preferring
+     * shutter-synchronized Optical Lock frames when enabled, and evaluates the stillness gate.
+     */
+    suspend fun runStillnessGatedBurst(
+        config: StillnessGateConfig,
+        labelPrefix: String,
+        readingIndex: Int = 1,
+        totalReadings: Int = 1
+    ): BurstEvaluationResult {
+        val samples = mutableListOf<BurstImuSample>()
+        val targetCount = config.burstSampleCount.coerceIn(10, 30)
+        val useOptical = _opticalLockState.value.enabled
+        val startMs = System.currentTimeMillis()
+        var lastOpticalTs = -1L
+        val phaseTag = if (totalReadings > 1) " $readingIndex/$totalReadings" else ""
+        val denom = totalReadings.coerceAtLeast(1).toFloat()
+
+        if (useOptical) {
+            val deadlineMs = startMs + 1600L
+            while (samples.size < targetCount && System.currentTimeMillis() < deadlineMs) {
+                val nowMs = System.currentTimeMillis()
+                val lock = _opticalLockState.value
+                val snap = sensorEngine.telemetry.value
+                val isFresh = (nowMs - lock.timestampMs) in 0L..350L
+                if (lock.enabled && lock.isLocked && isFresh && !lock.frameRejectedFastMotion && lock.confidence >= 0.2f && lock.timestampMs > lastOpticalTs) {
+                    lastOpticalTs = lock.timestampMs
+                    samples += BurstImuSample(
+                        timestampNs = if (snap.latestTimestampNs > 0L) snap.latestTimestampNs else System.nanoTime(),
+                        altitudeDeg = (lock.compensatedAltDeg + _micrometerTrimDeg.value).coerceIn(-89.5, 89.5),
+                        azimuthDeg = lock.compensatedAzDeg,
+                        opticalRollDeg = snap.opticalRollDeg,
+                        accelNormMps2 = snap.accelNormMps2,
+                        gyroNormRadPerSec = snap.gyroNormRadPerSec,
+                        hasAccel = snap.hasAccelerometer,
+                        hasGyro = snap.hasGyroscope,
+                        fromOpticalLock = true
+                    )
+                    val subProgress = samples.size.toFloat() / targetCount.toFloat()
+                    _burstCapture.value = BurstCaptureState(
+                        capturing = true,
+                        progress = ((readingIndex - 1) + subProgress) / denom,
+                        sampleCount = (readingIndex - 1) * targetCount + samples.size,
+                        label = "$labelPrefix$phaseTag (Locked ${samples.size}/$targetCount)…"
+                    )
+                }
+                delay(40L)
+            }
+        }
+
+        if (samples.size < config.minQuietSamples) {
+            samples.clear()
+            val delayMs = (1000L / targetCount.toLong()).coerceIn(35L, 80L)
+            for (i in 1..targetCount) {
+                val base = sensorEngine.currentBurstSample()
+                samples += base.copy(
+                    altitudeDeg = (base.altitudeDeg + _micrometerTrimDeg.value).coerceIn(-89.5, 89.5)
+                )
+                val subProgress = i.toFloat() / targetCount.toFloat()
+                _burstCapture.value = BurstCaptureState(
+                    capturing = true,
+                    progress = ((readingIndex - 1) + subProgress) / denom,
+                    sampleCount = (readingIndex - 1) * targetCount + i,
+                    label = "$labelPrefix$phaseTag ($i/$targetCount)…"
+                )
+                delay(delayMs)
+            }
+        }
+
+        return LifeboatAccuracyMath.evaluateBurstStillness(samples, config)
+    }
+
+    /**
+     * Automatically takes 3 consecutive reticle sight readings in one tap (preferring
+     * optically locked frames and falling back seamlessly to unlagged fused sensors),
+     * averages the 3 readings, computes Ho and calculated Zn, and saves a single SightRecord.
+     */
+    fun captureDampedSight(
+        notes: String = "",
+        overrideBody: CelestialBody? = null,
+        isUnidentified: Boolean = false
+    ) {
         if (_burstCapture.value.capturing) return
         val lockedBody = overrideBody ?: _selectedBody.value
-        val lockedLimb = if (lockedBody.hasDiskLimb) {
+        val lockedLimb = if (!isUnidentified && lockedBody.hasDiskLimb) {
             _selectedLimb.value
         } else {
             ObservedLimb.CENTER
@@ -971,141 +2137,218 @@ class SextantViewModel(
         val targetFixLabel = activeFix.activeSession?.name
 
         viewModelScope.launch {
-            val totalSamples = 20
-            val altSamples = mutableListOf<Double>()
-            val azSinSamples = mutableListOf<Double>()
-            val azCosSamples = mutableListOf<Double>()
-            val jitterSamples = mutableListOf<Double>()
-            val startEpoch = System.currentTimeMillis()
-
-            val bodyLabel = lockedBody.displayName(settings.value.almanacStandard)
+            val totalReadings = ThreeSightAverageHelper.REQUIRED_SHOTS // 3 automatic readings per tap
+            val samplesPerReading = 10
+            val totalSteps = totalReadings * samplesPerReading
+            val readings = mutableListOf<PendingSightSample>()
+            val prefs = settings.value
+            val bodyLabel = if (isUnidentified) UNIDENTIFIED_BODY_NAME else lockedBody.displayName(prefs.almanacStandard)
             val useOpticalLock = _opticalLockState.value.enabled
+
             _burstCapture.value = BurstCaptureState(
                 capturing = true,
                 progress = 0f,
                 sampleCount = 0,
-                label = if (useOpticalLock) "Lock $bodyLabel (0/$totalSamples)…" else "$bodyLabel (0/$totalSamples)…"
+                label = "Reading 1/$totalReadings: $bodyLabel…"
             )
             try {
-                var usedOpticalFrames = 0
-                if (useOpticalLock) {
-                    // Wait for up to ~2.8s of crisp, low-motion optically tracked camera frames
-                    // where Ha(t) = Alt_sensor(t) + optical pixel offset(t).
-                    val deadlineMs = startEpoch + 2800L
-                    var lastFrameTs = -1L
-                    while (altSamples.size < totalSamples && System.currentTimeMillis() < deadlineMs) {
-                        val lock = _opticalLockState.value
-                        if (lock.enabled && lock.isLocked && !lock.frameRejectedFastMotion && lock.timestampMs > lastFrameTs) {
-                            lastFrameTs = lock.timestampMs
-                            altSamples += lock.compensatedAltDeg.coerceIn(-5.0, 90.0)
-                            val azRad = lock.compensatedAzDeg * (PI / 180.0)
-                            azSinSamples += sin(azRad)
-                            azCosSamples += cos(azRad)
-                            jitterSamples += sensorEngine.telemetry.value.jitterArcMin
-                            usedOpticalFrames = altSamples.size
+                for (readingIdx in 1..totalReadings) {
+                    val altSamples = mutableListOf<Double>()
+                    val jitterSamples = mutableListOf<Double>()
+                    val deltaAltSamples = mutableListOf<Double>()
+                    val readingStartMs = System.currentTimeMillis()
+                    var usedOpticalFrames = 0
+
+                    if (useOpticalLock) {
+                        val deadlineMs = readingStartMs + 1000L
+                        var lastFrameTs = -1L
+                        while (altSamples.size < samplesPerReading && System.currentTimeMillis() < deadlineMs) {
+                            val nowMs = System.currentTimeMillis()
+                            val lock = _opticalLockState.value
+                            val isFresh = (nowMs - lock.timestampMs) in 0L..350L
+                            if (lock.enabled && lock.isLocked && isFresh && !lock.frameRejectedFastMotion && lock.confidence >= 0.2f && lock.timestampMs > lastFrameTs) {
+                                lastFrameTs = lock.timestampMs
+                                altSamples += lock.compensatedAltDeg.coerceIn(-5.0, 90.0)
+                                deltaAltSamples += lock.deltaAltDeg
+                                jitterSamples += sensorEngine.telemetry.value.jitterArcMin
+                                usedOpticalFrames = altSamples.size
+                                val overallDone = (readingIdx - 1) * samplesPerReading + usedOpticalFrames
+                                _burstCapture.value = BurstCaptureState(
+                                    capturing = true,
+                                    progress = overallDone.toFloat() / totalSteps.toFloat(),
+                                    sampleCount = overallDone,
+                                    label = "Reading $readingIdx/$totalReadings • Locked $usedOpticalFrames/$samplesPerReading…"
+                                )
+                            }
+                            delay(35L)
+                        }
+                    }
+
+                    val fellBackToSensors = useOpticalLock && usedOpticalFrames < 3
+                    if (!useOpticalLock || fellBackToSensors) {
+                        if (fellBackToSensors) {
+                            altSamples.clear()
+                            jitterSamples.clear()
+                            deltaAltSamples.clear()
+                            usedOpticalFrames = 0
+                        }
+                        // Unlagged fused samples averaged directly per reading for a clean zero-lag boxcar.
+                        for (i in 1..samplesPerReading) {
+                            val snap = sensorEngine.telemetry.value
+                            val hs = (snap.fusedAltitudeDeg + _micrometerTrimDeg.value).coerceIn(-5.0, 90.0)
+                            altSamples += hs
+                            jitterSamples += snap.jitterArcMin
+                            val overallDone = (readingIdx - 1) * samplesPerReading + i
                             _burstCapture.value = BurstCaptureState(
                                 capturing = true,
-                                progress = usedOpticalFrames.toFloat() / totalSamples.toFloat(),
-                                sampleCount = usedOpticalFrames,
-                                label = "Lock $bodyLabel ($usedOpticalFrames/$totalSamples)…"
+                                progress = overallDone.toFloat() / totalSteps.toFloat(),
+                                sampleCount = overallDone,
+                                label = "Reading $readingIdx/$totalReadings ($i/$samplesPerReading)…"
                             )
+                            delay(55L)
                         }
-                        delay(40L)
                     }
+
+                    val midEpoch = (readingStartMs + System.currentTimeMillis()) / 2L
+                    val phoneLoc = locationTracker.locationState.value
+                    val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
+                    val refLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
+
+                    readings += PendingSightSample(
+                        bodyId = lockedBody.id,
+                        limb = lockedLimb,
+                        epochMs = midEpoch,
+                        rawHsDeg = trimmedMean(altSamples),
+                        jitterArcMin = jitterSamples.average(),
+                        usedOpticalFrames = usedOpticalFrames,
+                        deltaAltAvgDeg = if (deltaAltSamples.isNotEmpty()) deltaAltSamples.average() else null,
+                        fellBackToSensors = fellBackToSensors,
+                        refLat = refLat,
+                        refLon = refLon,
+                        phoneLocationAvailable = phoneLoc.available,
+                        notes = notes
+                    )
                 }
 
-                val fellBackToSensors = useOpticalLock && usedOpticalFrames < 5
-                if (!useOpticalLock || fellBackToSensors) {
-                    if (fellBackToSensors) {
-                        altSamples.clear()
-                        azSinSamples.clear()
-                        azCosSamples.clear()
-                        jitterSamples.clear()
-                        usedOpticalFrames = 0
-                    }
-                    for (i in 1..totalSamples) {
-                        val snap = sensorEngine.telemetry.value
-                        val hs = (snap.dampenedAltitudeDeg + _micrometerTrimDeg.value).coerceIn(-5.0, 90.0)
-                        altSamples += hs
-                        val azRad = snap.azimuthDeg * (PI / 180.0)
-                        azSinSamples += sin(azRad)
-                        azCosSamples += cos(azRad)
-                        jitterSamples += snap.jitterArcMin
-                        _burstCapture.value = BurstCaptureState(
-                            capturing = true,
-                            progress = i.toFloat() / totalSamples.toFloat(),
-                            sampleCount = i,
-                            label = "$bodyLabel ($i/$totalSamples)…"
-                        )
-                        delay(100L)
-                    }
-                }
-
-                val midEpoch = (startEpoch + System.currentTimeMillis()) / 2L
-                val meanHsDeg = altSamples.average()
-                val prefs = settings.value
-                val meanUnbiasedAzDeg = AlmanacEngine.normalizeDegrees(
-                    atan2(azSinSamples.average(), azCosSamples.average()) * (180.0 / PI)
+                // Average the 3 consecutive reticle readings into one single sight.
+                val avg = ThreeSightAverageHelper.average(readings)
+                val readingSigmaArcMin = LifeboatAccuracyMath.computeSampleStdDevArcMin(
+                    readings.map { it.rawHsDeg }
                 )
-                val calibratedAzDeg = AlmanacEngine.normalizeDegrees(
-                    meanUnbiasedAzDeg + prefs.azimuthBiasDeg
-                )
-                val meanJitter = jitterSamples.average()
-
-                val phoneLoc = locationTracker.locationState.value
-                val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
-                val body = lockedBody
-                val limb = lockedLimb
-                val ephemeris = AlmanacEngine.computeEphemeris(body, midEpoch, prefs.almanacStandard)
-                val correction = AlmanacEngine.correctAltitude(
-                    sextantAltDeg = meanHsDeg,
-                    limb = limb,
-                    ephemeris = ephemeris,
-                    standard = prefs.almanacStandard,
-                    indexErrorArcMin = prefs.indexErrorArcMin,
-                    heightOfEyeMeters = 0.0,
-                    artificialHorizon = true,
-                    temperatureCelsius = prefs.temperatureCelsius,
-                    pressureHpa = prefs.pressureHpa,
-                    observerLatDeg = refLat,
-                    observerElevationMeters = prefs.observerElevationMeters
-                )
-                val autoNote = when {
-                    usedOpticalFrames >= 5 -> if (notes.isBlank()) "Optical Lock ($usedOpticalFrames frames)" else "$notes • Optical Lock ($usedOpticalFrames frames)"
-                    fellBackToSensors -> if (notes.isBlank()) "Sensor fallback (lock lost)" else "$notes • Sensor fallback"
-                    else -> notes
-                }
-                val record = SightRecord(
-                    userId = currentUserId,
-                    fixId = targetFixId,
-                    bodyId = body.id,
-                    bodyName = body.displayName(prefs.almanacStandard),
-                    limb = limb.code,
-                    almanacStandard = prefs.almanacStandard.code,
-                    observedAtEpochMs = midEpoch,
-                    sextantAltDeg = correction.apparentAltDeg,
-                    observedAltDeg = correction.observedAltDeg,
-                    azimuthDeg = calibratedAzDeg,
-                    phoneLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg,
-                    phoneLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg,
-                    phoneLocationAvailable = phoneLoc.available,
-                    ghaDeg = ephemeris.ghaDeg,
-                    decDeg = ephemeris.decDeg,
-                    dampingTauSec = prefs.dampingTauSec,
-                    jitterArcMin = meanJitter,
-                    includedInFix = true,
-                    notes = autoNote
-                )
-
-                val saveResult = sightRepository.saveSight(record)
-                if (saveResult.isSuccess) {
-                    val fixSuffix = if (!targetFixLabel.isNullOrBlank()) " → $targetFixLabel" else ""
-                    val modeTag = when {
-                        usedOpticalFrames >= 5 -> " [Optical Lock $usedOpticalFrames]"
-                        fellBackToSensors -> " [Sensor Fallback]"
+                val record = if (isUnidentified) {
+                    val liveAz = BackCameraOrientationMath.normalizeAzimuth(
+                        sensorEngine.telemetry.value.fusedAzimuthDeg + prefs.azimuthBiasDeg
+                    )
+                    val altClamped = avg.meanRawHsDeg.coerceIn(-10.0, 95.0)
+                    val spreadTag = String.format(Locale.US, "NEEDS ID • Auto 3-reading avg (spread %.1f')", avg.spreadArcMin)
+                    val lockTag = when {
+                        avg.totalOpticalFrames >= 9 -> " • Optical Lock"
+                        avg.anySensorFallback -> " • Sensor fallback"
                         else -> ""
                     }
-                    _statusBanner.value = "Sight logged$fixSuffix$modeTag: ${record.bodyName} Ho ${AlmanacEngine.formatDegMin(record.observedAltDeg)} • Az ${String.format(Locale.US, "%05.1f°", record.azimuthDeg)}"
+                    SightRecord(
+                        userId = currentUserId,
+                        fixId = targetFixId,
+                        bodyId = UNIDENTIFIED_BODY_ID,
+                        bodyName = UNIDENTIFIED_BODY_NAME,
+                        limb = ObservedLimb.CENTER.code,
+                        almanacStandard = prefs.almanacStandard.code,
+                        observedAtEpochMs = avg.meanEpochMs,
+                        sextantAltDeg = altClamped,
+                        observedAltDeg = altClamped,
+                        azimuthDeg = liveAz,
+                        phoneLat = avg.refLat,
+                        phoneLon = avg.refLon,
+                        phoneLocationAvailable = avg.phoneLocationAvailable,
+                        ghaDeg = 0.0,
+                        decDeg = 0.0,
+                        dampingTauSec = prefs.dampingTauSec,
+                        jitterArcMin = avg.meanJitterArcMin,
+                        includedInFix = false,
+                        notes = (if (notes.isBlank()) "$spreadTag$lockTag" else "$notes • $spreadTag$lockTag").take(200),
+                        captureMode = "SINGLE",
+                        confidenceTier = SightConfidenceTier.LOW.code,
+                        sigmaArcMin = maxOf(readingSigmaArcMin, avg.meanJitterArcMin),
+                        tMidEpochMs = avg.meanEpochMs
+                    )
+                } else {
+                    val ephemeris = AlmanacEngine.computeEphemeris(lockedBody, avg.meanEpochMs, prefs.almanacStandard)
+                    // Always store calculated Zn (never raw magnetometer heading) for sight records.
+                    val (_, _, calcZnDeg) = CelestialFixSolver.computeHcAndZn(
+                        latDeg = avg.refLat,
+                        lonDeg = avg.refLon,
+                        ghaDeg = ephemeris.ghaDeg,
+                        decDeg = ephemeris.decDeg
+                    )
+                    val correction = AlmanacEngine.correctAltitude(
+                        sextantAltDeg = avg.meanRawHsDeg,
+                        limb = lockedLimb,
+                        ephemeris = ephemeris,
+                        standard = prefs.almanacStandard,
+                        indexErrorArcMin = prefs.effectiveIndexErrorArcMin(calcZnDeg),
+                        heightOfEyeMeters = 0.0,
+                        artificialHorizon = true,
+                        temperatureCelsius = prefs.temperatureCelsius,
+                        pressureHpa = prefs.pressureHpa,
+                        observerLatDeg = avg.refLat,
+                        observerElevationMeters = prefs.observerElevationMeters
+                    )
+
+                    val spreadTag = String.format(Locale.US, "Auto 3-reading avg (spread %.1f')", avg.spreadArcMin)
+                    val lockTag = when {
+                        avg.totalOpticalFrames >= 9 -> " • Optical Lock"
+                        avg.anySensorFallback -> " • Sensor fallback"
+                        else -> ""
+                    }
+                    val autoNote = if (notes.isBlank()) "$spreadTag$lockTag" else "$notes • $spreadTag$lockTag"
+
+                    SightRecord(
+                        userId = currentUserId,
+                        fixId = targetFixId,
+                        bodyId = lockedBody.id,
+                        bodyName = bodyLabel,
+                        limb = lockedLimb.code,
+                        almanacStandard = prefs.almanacStandard.code,
+                        observedAtEpochMs = avg.meanEpochMs,
+                        sextantAltDeg = correction.apparentAltDeg,
+                        observedAltDeg = correction.observedAltDeg,
+                        azimuthDeg = calcZnDeg,
+                        phoneLat = avg.refLat,
+                        phoneLon = avg.refLon,
+                        phoneLocationAvailable = avg.phoneLocationAvailable,
+                        ghaDeg = ephemeris.ghaDeg,
+                        decDeg = ephemeris.decDeg,
+                        dampingTauSec = prefs.dampingTauSec,
+                        jitterArcMin = avg.meanJitterArcMin,
+                        includedInFix = true,
+                        notes = autoNote,
+                        captureMode = "SINGLE",
+                        confidenceTier = SightConfidenceTier.LOW.code,
+                        sigmaArcMin = maxOf(readingSigmaArcMin, avg.meanJitterArcMin),
+                        tMidEpochMs = avg.meanEpochMs
+                    )
+                }
+
+                val saveResult = sightRepository.saveSightWithStatus(record)
+                if (saveResult.isSuccess) {
+                    val status = saveResult.getOrNull()
+                    val syncSuffix = if (status?.syncedToServer == false) " (queued offline)" else ""
+                    if (isUnidentified) {
+                        _pendingIdentifySight.value = record.copy(id = status?.id.orEmpty())
+                        _statusBanner.value = "Unidentified sight saved$syncSuffix — select the object you sighted."
+                    } else {
+                        val fixSuffix = if (!targetFixLabel.isNullOrBlank()) " → $targetFixLabel" else ""
+                        _statusBanner.value = String.format(
+                            Locale.US,
+                            "Auto 3× avg saved%s%s: %s Ho %s • Zn %05.1f° • spread %.1f'",
+                            fixSuffix,
+                            syncSuffix,
+                            record.bodyName,
+                            AlmanacEngine.formatDegMin(record.observedAltDeg),
+                            record.azimuthDeg,
+                            avg.spreadArcMin
+                        )
+                    }
                 } else {
                     _statusBanner.value = "Could not save sight: ${saveResult.exceptionOrNull()?.localizedMessage ?: "Unknown error"}"
                 }
@@ -1134,7 +2377,15 @@ class SextantViewModel(
             val effectiveLimb = if (body.hasDiskLimb) limb else ObservedLimb.CENTER
             val phoneLoc = locationTracker.locationState.value
             val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
+            val refLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
             val ephemeris = AlmanacEngine.computeEphemeris(body, sightEpochMs, prefs.almanacStandard)
+            // Always use calculated Zn rather than the magnetometer or manual bearing.
+            val (_, _, calcZnDeg) = CelestialFixSolver.computeHcAndZn(
+                latDeg = refLat,
+                lonDeg = refLon,
+                ghaDeg = ephemeris.ghaDeg,
+                decDeg = ephemeris.decDeg
+            )
             val correction = AlmanacEngine.correctAltitude(
                 sextantAltDeg = sextantAltDeg,
                 limb = effectiveLimb,
@@ -1159,16 +2410,19 @@ class SextantViewModel(
                 observedAtEpochMs = sightEpochMs,
                 sextantAltDeg = correction.apparentAltDeg,
                 observedAltDeg = correction.observedAltDeg,
-                azimuthDeg = AlmanacEngine.normalizeDegrees(azimuthDeg),
-                phoneLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg,
-                phoneLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg,
+                azimuthDeg = calcZnDeg,
+                phoneLat = refLat,
+                phoneLon = refLon,
                 phoneLocationAvailable = phoneLoc.available,
                 ghaDeg = ephemeris.ghaDeg,
                 decDeg = ephemeris.decDeg,
                 dampingTauSec = prefs.dampingTauSec,
                 jitterArcMin = 0.0,
                 includedInFix = true,
-                notes = notes
+                notes = notes,
+                captureMode = "MANUAL",
+                confidenceTier = SightConfidenceTier.MEDIUM.code,
+                tMidEpochMs = sightEpochMs
             )
             val res = sightRepository.saveSight(record)
             _statusBanner.value = if (res.isSuccess) {
@@ -1212,6 +2466,7 @@ class SextantViewModel(
         if (sight.id.isBlank()) return
         viewModelScope.launch {
             val prefs = settings.value
+            val wasUnidentified = sight.bodyId.equals(UNIDENTIFIED_BODY_ID, ignoreCase = true)
             val standard = AlmanacStandard.fromCode(sight.almanacStandard)
             val effectiveLimb = if (newBody.hasDiskLimb) newLimb else ObservedLimb.CENTER
             val ephemeris = AlmanacEngine.computeEphemeris(
@@ -1219,20 +2474,38 @@ class SextantViewModel(
                 epochMs = sight.observedAtEpochMs,
                 standard = standard
             )
+            val refLat = if (sight.phoneLocationAvailable) sight.phoneLat else prefs.drLatDeg
+            val refLon = if (sight.phoneLocationAvailable) sight.phoneLon else prefs.drLonDeg
+            val (_, _, calcZnDeg) = CelestialFixSolver.computeHcAndZn(
+                latDeg = refLat,
+                lonDeg = refLon,
+                ghaDeg = ephemeris.ghaDeg,
+                decDeg = ephemeris.decDeg
+            )
+            val ieArcMin = if (wasUnidentified && sight.captureMode != "ABA") {
+                prefs.effectiveIndexErrorArcMin(calcZnDeg)
+            } else {
+                0.0
+            }
             val correction = AlmanacEngine.correctAltitude(
                 sextantAltDeg = sight.sextantAltDeg,
                 limb = effectiveLimb,
                 ephemeris = ephemeris,
                 standard = standard,
-                indexErrorArcMin = 0.0,
+                indexErrorArcMin = ieArcMin,
                 heightOfEyeMeters = 0.0,
                 artificialHorizon = true,
                 temperatureCelsius = prefs.temperatureCelsius,
                 pressureHpa = prefs.pressureHpa,
-                observerLatDeg = if (sight.phoneLocationAvailable) sight.phoneLat else prefs.drLatDeg,
+                observerLatDeg = refLat,
                 observerElevationMeters = prefs.observerElevationMeters
             )
             val displayName = newBody.displayName(standard)
+            val cleanedNotes = if (wasUnidentified) {
+                sight.notes.removePrefix("NEEDS ID • ").removePrefix("NEEDS ID").trim()
+            } else {
+                null
+            }
             val res = sightRepository.reassignSightBody(
                 sightId = sight.id,
                 bodyId = newBody.id,
@@ -1240,10 +2513,17 @@ class SextantViewModel(
                 limb = effectiveLimb.code,
                 observedAltDeg = correction.observedAltDeg,
                 ghaDeg = ephemeris.ghaDeg,
-                decDeg = ephemeris.decDeg
+                decDeg = ephemeris.decDeg,
+                azimuthDeg = calcZnDeg,
+                includedInFix = if (wasUnidentified) true else null,
+                notes = cleanedNotes
             )
+            if (_pendingIdentifySight.value?.id == sight.id) {
+                _pendingIdentifySight.value = null
+            }
             _statusBanner.value = if (res.isSuccess) {
-                "Reassigned sight to $displayName • Ho ${AlmanacEngine.formatDegMin(correction.observedAltDeg)}"
+                val verb = if (wasUnidentified) "Identified sight as" else "Reassigned sight to"
+                "$verb $displayName • Ho ${AlmanacEngine.formatDegMin(correction.observedAltDeg)}"
             } else {
                 "Could not reassign body: ${res.exceptionOrNull()?.localizedMessage}"
             }
@@ -1270,7 +2550,8 @@ class SextantViewModel(
                 limb = inputs.limb.code,
                 ghaDeg = result.ghaTotalDeg,
                 decDeg = result.decTotalDeg,
-                manualAlmanac = encoded
+                manualAlmanac = encoded,
+                azimuthDeg = result.znDeg
             )
             _statusBanner.value = if (res.isSuccess) {
                 "Saved Almanac data for $displayName • GHA ${
@@ -1313,8 +2594,34 @@ class SextantViewModel(
         val unassignedMotion: UnassignedMotionParams
     )
 
-    private companion object {
-        const val TAG = "SextantVM"
-        const val STOP_TIMEOUT_MILLIS = 5000L
+    // Drops the highest and lowest 20% of readings so a single bump or glitch can't ruin a sight.
+    private fun trimmedMean(values: List<Double>, trimFraction: Double = 0.2): Double {
+        if (values.isEmpty()) return 0.0
+        val sorted = values.sorted()
+        val trim = if (sorted.size >= 5) (sorted.size * trimFraction).toInt().coerceAtLeast(1) else 0
+        val kept = sorted.subList(trim, sorted.size - trim)
+        return kept.average()
+    }
+
+    // Same spike-proof average for compass directions (handles 359° -> 1° wrap-around cleanly).
+    private fun trimmedCircularMeanDeg(anglesDeg: List<Double>, trimFraction: Double = 0.2): Double {
+        if (anglesDeg.isEmpty()) return 0.0
+        val rad = PI / 180.0
+        val roughMeanDeg = AlmanacEngine.normalizeDegrees(
+            atan2(anglesDeg.map { sin(it * rad) }.average(), anglesDeg.map { cos(it * rad) }.average()) / rad
+        )
+        val sortedOffsets = anglesDeg.map { BackCameraOrientationMath.wrapSignedDegrees(it - roughMeanDeg) }.sorted()
+        val trim = if (sortedOffsets.size >= 5) (sortedOffsets.size * trimFraction).toInt().coerceAtLeast(1) else 0
+        val keptOffsets = sortedOffsets.subList(trim, sortedOffsets.size - trim)
+        return AlmanacEngine.normalizeDegrees(roughMeanDeg + keptOffsets.average())
+    }
+
+    companion object {
+        const val UNIDENTIFIED_BODY_ID = "UNIDENTIFIED"
+        const val UNIDENTIFIED_BODY_NAME = "Unidentified Object"
+        // Matches the drawn center aiming circle radius (0.24 * width ≈ 0.18 * height on portrait phones).
+        const val CLOSEST_RING_FOV_FRACTION = 0.18
+        private const val TAG = "SextantVM"
+        private const val STOP_TIMEOUT_MILLIS = 5000L
     }
 }

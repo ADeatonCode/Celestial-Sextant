@@ -46,21 +46,30 @@ import com.example.almanac.AlmanacEngine
 import com.example.almanac.AlmanacStandard
 import com.example.almanac.BodyCategory
 import com.example.almanac.CelestialBody
+import com.example.data.SightRecord
 import com.example.navigation.CelestialFixSolver
+import com.example.ui.components.LunarDistancePanel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
-// The "pocket star book" screen showing all 64 stars, planets, the Sun, and the Moon.
-// You can search, filter by what's up in the sky right now, and tap one to aim at it.
+private enum class AlmanacSection(val label: String) {
+    ALMANAC("Almanac"),
+    LUNARS("Lunars")
+}
+
+// The "pocket star book" screen showing all 64 stars, planets, the Sun, and the Moon,
+// plus an interactive Lunar Distance (Lunars) planner & watch-error solver.
 @Composable
 fun AlmanacScreen(
     liveState: LiveSextantUiState,
+    activeFixSights: List<SightRecord> = emptyList(),
     onSelectStandard: (AlmanacStandard) -> Unit,
     onSelectBody: (CelestialBody) -> Unit
 ) {
     val standard = liveState.settings.almanacStandard
+    var section by remember { mutableStateOf(AlmanacSection.ALMANAC) }
     var query by remember { mutableStateOf("") }
     var categoryFilter by remember { mutableStateOf<BodyCategory?>(null) }
     var aboveHorizonOnly by remember { mutableStateOf(false) }
@@ -128,6 +137,32 @@ fun AlmanacScreen(
                 }
             }
 
+            // Switch between Almanac tables and Lunar Distance (Lunars) calculator.
+            item {
+                SingleChoiceSegmentedButtonRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("almanac_section_selector")
+                ) {
+                    AlmanacSection.entries.forEachIndexed { idx, entry ->
+                        SegmentedButton(
+                            shape = SegmentedButtonDefaults.itemShape(
+                                index = idx,
+                                count = AlmanacSection.entries.size
+                            ),
+                            selected = section == entry,
+                            onClick = { section = entry },
+                            modifier = Modifier.testTag("almanac_section_${entry.name.lowercase()}")
+                        ) {
+                            Text(
+                                text = entry.label,
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                    }
+                }
+            }
+
             // Switch between US (USNO) and French (IMCCE) almanac naming styles.
             item {
                 SingleChoiceSegmentedButtonRow(
@@ -153,6 +188,16 @@ fun AlmanacScreen(
                     }
                 }
             }
+
+            if (section == AlmanacSection.LUNARS) {
+                item {
+                    LunarDistancePanel(
+                        liveState = liveState,
+                        activeFixSights = activeFixSights,
+                        onAimBody = onSelectBody
+                    )
+                }
+            } else {
 
             // Today's quick summary card (UTC clock, Aries angle, Sun size, etc.).
             item {
@@ -195,7 +240,7 @@ fun AlmanacScreen(
                                 value = AlmanacEngine.formatDegMin(sunEphem.ghaAriesDeg)
                             )
                             AlmanacStat(
-                                label = if (standard == AlmanacStandard.IMCCE) "Éq. Temps" else "Eq. Time",
+                                label = "Eq. Time",
                                 value = String.format(Locale.US, "%+.2fm", sunEphem.equationOfTimeMin ?: 0.0)
                             )
                             AlmanacStat(
@@ -384,6 +429,7 @@ fun AlmanacScreen(
             }
 
             item { Spacer(modifier = Modifier.height(16.dp)) }
+            }
         }
     }
 }

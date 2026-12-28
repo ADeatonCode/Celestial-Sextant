@@ -29,10 +29,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Help
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.CenterFocusStrong
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Tune
@@ -61,6 +63,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -80,12 +83,16 @@ import com.example.auth.AuthScreen
 import com.example.auth.signOutUser
 import com.example.data.SextantPreferencesRepository
 import com.example.data.SightRepository
+import com.example.sensors.DeviceCapabilityProbe
 import com.example.sensors.PhoneLocationTracker
 import com.example.sensors.SextantSensorEngine
+import com.example.ui.AlignScreen
 import com.example.ui.AlmanacScreen
 import com.example.ui.CalibrateScreen
+import com.example.ui.DebugBenchmarkScreen
 import com.example.ui.FixAndLogScreen
 import com.example.ui.HelpScreen
+import com.example.ui.QuickGuideScreen
 import com.example.ui.SextantCameraScreen
 import com.example.ui.SextantViewModel
 import com.example.ui.SightsUiState
@@ -94,9 +101,11 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-// Lists the 5 main tabs you can tap at the bottom (or side on a tablet).
+// Lists the 6 main tabs at the bottom (or side rail on tablets).
 enum class SextantTab(
     val route: String,
     val label: String,
@@ -104,10 +113,11 @@ enum class SextantTab(
     val unselectedIcon: ImageVector
 ) {
     SEXTANT("sextant", "Sextant", Icons.Filled.CameraAlt, Icons.Outlined.CameraAlt),
+    ALIGN("align", "Align", Icons.Filled.CenterFocusStrong, Icons.Outlined.CenterFocusStrong),
     ALMANAC("almanac", "Almanac", Icons.Filled.MenuBook, Icons.Outlined.MenuBook),
-    FIX_LOG("fix_log", "Fix & Log", Icons.Filled.Explore, Icons.Outlined.Explore),
+    FIX_LOG("fix_log", "Fixes", Icons.Filled.Explore, Icons.Outlined.Explore),
     CALIBRATE("calibrate", "Calibrate", Icons.Filled.Tune, Icons.Outlined.Tune),
-    HELP("help", "Help", Icons.AutoMirrored.Filled.Help, Icons.AutoMirrored.Outlined.HelpOutline)
+    GUIDE("guide", "Guide", Icons.AutoMirrored.Filled.Help, Icons.AutoMirrored.Outlined.HelpOutline)
 }
 
 // This is where the Android app wakes up and starts drawing our screens.
@@ -312,7 +322,17 @@ private fun AuthenticatedSextantShell(
     val sightsState by viewModel.sightsState.collectAsStateWithLifecycle()
     val activeFixState by viewModel.activeFixState.collectAsStateWithLifecycle()
 
+    // Probe IMU & Camera2 capabilities once at startup so guardrails and Debug mode show real hardware data.
+    LaunchedEffect(viewModel) {
+        val report = withContext(Dispatchers.IO) {
+            DeviceCapabilityProbe.probe(context.applicationContext)
+        }
+        viewModel.setDeviceCapabilities(report)
+    }
+
     var activeTab by rememberSaveable { mutableStateOf(SextantTab.SEXTANT) }
+    var showHelpScreen by rememberSaveable { mutableStateOf(false) }
+    var showDebugScreen by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(liveState.statusBanner) {
@@ -323,15 +343,40 @@ private fun AuthenticatedSextantShell(
         }
     }
 
-    // Pressing Android's Back button from another tab takes you back to the Sextant camera.
-    if (activeTab != SextantTab.SEXTANT) {
+    // Back returns from Help/Debug to the current tab, or from another tab back to the Sextant camera.
+    if (showHelpScreen) {
+        BackHandler { showHelpScreen = false }
+    } else if (showDebugScreen) {
+        BackHandler { showDebugScreen = false }
+    } else if (activeTab != SextantTab.SEXTANT) {
         BackHandler { activeTab = SextantTab.SEXTANT }
     }
 
     val sightCount = (sightsState as? SightsUiState.Success)?.sights?.size ?: 0
+    val isCameraTab = !showHelpScreen && !showDebugScreen &&
+        (activeTab == SextantTab.SEXTANT || activeTab == SextantTab.ALIGN)
+    var isPhoneInverted by remember { mutableStateOf(false) }
+    val liveOptRoll = liveState.sensor.opticalRollDeg
+    LaunchedEffect(liveOptRoll, isCameraTab) {
+        isPhoneInverted = if (isCameraTab) {
+            com.example.sensors.BackCameraOrientationMath.updateInvertedPortraitState(
+                opticalRollDeg = liveOptRoll,
+                currentlyInverted = isPhoneInverted
+            )
+        } else {
+            false
+        }
+    }
+
+    val invertCameraUi = isCameraTab && isPhoneInverted
 
     CelestialSextantTheme(nightVisionRed = liveState.settings.nightVisionRed) {
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        // Keep the root BoxWithConstraints (and CameraX PreviewView inside it) unrotated so the
+        // live camera sky and AR geometry stay 100% locked to the real world when flipped 180°;
+        // only pure-Compose text pills, HUD chrome, controls, and flip prompts rotate right-side up.
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxSize()
+        ) {
             // Wide screens (like tablets) put the tabs on the left side; phones put them at the bottom.
             val useNavRail = maxWidth >= 680.dp
 
@@ -342,7 +387,10 @@ private fun AuthenticatedSextantShell(
                 bottomBar = {
                     if (!useNavRail) {
                         NavigationBar(
-                            containerColor = MaterialTheme.colorScheme.surface
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.graphicsLayer {
+                                rotationZ = if (invertCameraUi) 180f else 0f
+                            }
                         ) {
                             SextantTab.entries.forEach { tab ->
                                 val selected = tab == activeTab
@@ -381,6 +429,9 @@ private fun AuthenticatedSextantShell(
                             containerColor = MaterialTheme.colorScheme.surface,
                             modifier = Modifier
                                 .fillMaxHeight()
+                                .graphicsLayer {
+                                    rotationZ = if (invertCameraUi) 180f else 0f
+                                }
                                 .verticalScroll(rememberScrollState())
                         ) {
                             SextantTab.entries.forEach { tab ->
@@ -402,28 +453,71 @@ private fun AuthenticatedSextantShell(
                     }
 
                     Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-                        when (activeTab) {
+                        if (showHelpScreen) {
+                            HelpScreen(onBack = { showHelpScreen = false })
+                        } else if (showDebugScreen) {
+                            DebugBenchmarkScreen(
+                                liveState = liveState,
+                                onSampleBurst = { config, label ->
+                                    viewModel.runThreeReadingStillnessBurst(config, label)
+                                },
+                                onCurrentBurstSample = viewModel::currentBurstSample,
+                                onBack = { showDebugScreen = false }
+                            )
+                        } else when (activeTab) {
                             SextantTab.SEXTANT -> SextantCameraScreen(
                                 liveState = liveState,
                                 sightCount = sightCount,
+                                activeFixName = activeFixState.activeSession?.name ?: "Default Fix",
                                 onSelectAlmanac = viewModel::updateAlmanacStandard,
                                 onSelectBody = viewModel::selectBody,
                                 onSelectLimb = viewModel::selectLimb,
                                 onUpdateDampingTau = viewModel::updateDampingTau,
                                 onAdjustMicrometer = viewModel::setMicrometerTrim,
                                 onToggleNightVision = viewModel::toggleNightVision,
-                                onShootSight = { viewModel.captureDampedSight() },
-                                onShootClosestInHud = viewModel::captureClosestInHudCircle,
-                                onCalibrateOnTarget = viewModel::calibrateOnKnownTarget,
-                                onResetOpticalCalibration = viewModel::resetOpticalCalibration,
+                                onShootSight = viewModel::captureActiveTarget,
+                                onToggleAutoClosest = viewModel::toggleAutoSelectClosest,
+                                onResetAzimuthBias = viewModel::resetAzimuthBias,
+                                onOpenAlignTab = { activeTab = SextantTab.ALIGN },
                                 onCameraVerticalFovChanged = viewModel::updateCameraVerticalFov,
-                                onToggleOpticalLock = viewModel::toggleOpticalLock,
                                 onOpticalLockFrame = viewModel::onOpticalLockFrame,
-                                onPermissionsUpdated = viewModel::refreshLocationPermission
+                                onToggleAbaMode = {
+                                    viewModel.updateCalibration { cur ->
+                                        when {
+                                            cur.abaCaptureEnabled && cur.abaFlipPoints == 3 ->
+                                                cur.copy(abaCaptureEnabled = true, abaFlipPoints = 2)
+                                            cur.abaCaptureEnabled ->
+                                                cur.copy(abaCaptureEnabled = false)
+                                            else ->
+                                                cur.copy(abaCaptureEnabled = true, abaFlipPoints = 3)
+                                        }
+                                    }
+                                },
+                                onResetAbaSequence = viewModel::cancelAbaSequence,
+                                onDismissRollPrompt = viewModel::dismissRollPrompt,
+                                onIdentifySightBody = viewModel::reassignSightBody,
+                                onDismissIdentifySight = viewModel::dismissPendingIdentifySight,
+                                onSamplePoseAtTimestampNs = viewModel::samplePoseAtTimestampNs,
+                                onPermissionsUpdated = viewModel::refreshLocationPermission,
+                                isUiInverted = invertCameraUi
+                            )
+
+                            SextantTab.ALIGN -> AlignScreen(
+                                liveState = liveState,
+                                onRecordAlignPoint = viewModel::recordAlignPoint,
+                                onClearAlignPoints = viewModel::clearThreeStarAlign,
+                                onResetOpticalCalibration = viewModel::resetOpticalCalibration,
+                                onResetAzimuthBias = viewModel::resetAzimuthBias,
+                                onCameraVerticalFovChanged = viewModel::updateCameraVerticalFov,
+                                onOpticalLockFrame = viewModel::onOpticalLockFrame,
+                                onSamplePoseAtTimestampNs = viewModel::samplePoseAtTimestampNs,
+                                onPermissionsUpdated = viewModel::refreshLocationPermission,
+                                isUiInverted = invertCameraUi
                             )
 
                             SextantTab.ALMANAC -> AlmanacScreen(
                                 liveState = liveState,
+                                activeFixSights = activeFixState.sightsInActiveFix,
                                 onSelectStandard = viewModel::updateAlmanacStandard,
                                 onSelectBody = { body ->
                                     viewModel.selectBody(body)
@@ -457,7 +551,8 @@ private fun AuthenticatedSextantShell(
                                 onUpdateCalibration = viewModel::updateCalibration,
                                 onResetOpticalCalibration = viewModel::resetOpticalCalibration,
                                 onSyncDrFromPhoneGps = viewModel::syncDrFromPhoneGps,
-                                onOpenHelp = { activeTab = SextantTab.HELP },
+                                onOpenHelp = { showHelpScreen = true },
+                                onOpenDebugBenchmark = { showDebugScreen = true },
                                 onSignOut = {
                                     viewModel.stopHardwareSensors()
                                     signOutUser(
@@ -467,7 +562,12 @@ private fun AuthenticatedSextantShell(
                                 }
                             )
 
-                            SextantTab.HELP -> HelpScreen()
+                            SextantTab.GUIDE -> QuickGuideScreen(
+                                onOpenSextant = { activeTab = SextantTab.SEXTANT },
+                                onOpenAlign = { activeTab = SextantTab.ALIGN },
+                                onOpenFixes = { activeTab = SextantTab.FIX_LOG },
+                                onOpenFullManual = { showHelpScreen = true }
+                            )
                         }
                     }
                 }

@@ -69,7 +69,10 @@ fun ReassignBodyDialog(
     assumedLatDeg: Double,
     assumedLonDeg: Double,
     onDismiss: () -> Unit,
-    onConfirm: (CelestialBody, ObservedLimb) -> Unit
+    onConfirm: (CelestialBody, ObservedLimb) -> Unit,
+    titleText: String = "Change Sight Body",
+    confirmButtonText: String = "Reassign & Re-Reduce",
+    dismissButtonText: String = "Cancel"
 ) {
     val standard = remember(sight.almanacStandard) {
         AlmanacStandard.fromCode(sight.almanacStandard)
@@ -114,8 +117,15 @@ fun ReassignBodyDialog(
     }
 
     val bestCandidateId = rankedCandidates.firstOrNull()?.body?.id
+    val isUnidentified = sight.bodyId.equals("UNIDENTIFIED", ignoreCase = true)
     var selectedBody by remember(sight.id) {
-        mutableStateOf(AlmanacEngine.bodyById(sight.bodyId))
+        mutableStateOf(
+            if (isUnidentified) {
+                rankedCandidates.firstOrNull()?.body ?: AlmanacEngine.catalog.first()
+            } else {
+                AlmanacEngine.bodyById(sight.bodyId)
+            }
+        )
     }
     var selectedLimb by remember(sight.id) {
         mutableStateOf(ObservedLimb.fromCode(sight.limb))
@@ -144,11 +154,11 @@ fun ReassignBodyDialog(
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "Change Sight Body",
+                    text = titleText,
                     style = MaterialTheme.typography.titleMedium
                 )
                 Text(
-                    text = "Recorded Ha ${AlmanacEngine.formatDegMin(sight.sextantAltDeg)} • Az ${
+                    text = "Recorded Ha ${AlmanacEngine.formatDegMin(sight.sextantAltDeg)} • Zn ${
                         String.format(Locale.US, "%05.1f°", sight.azimuthDeg)
                     } • Ranked by sky match at sight UTC",
                     style = MaterialTheme.typography.labelSmall,
@@ -371,7 +381,7 @@ fun ReassignBodyDialog(
                 },
                 modifier = Modifier.testTag("confirm_reassign_body_button")
             ) {
-                Text("Reassign & Re-Reduce")
+                Text(confirmButtonText)
             }
         },
         dismissButton = {
@@ -379,7 +389,7 @@ fun ReassignBodyDialog(
                 onClick = onDismiss,
                 modifier = Modifier.testTag("cancel_reassign_body_button")
             ) {
-                Text("Cancel")
+                Text(dismissButtonText)
             }
         }
     )

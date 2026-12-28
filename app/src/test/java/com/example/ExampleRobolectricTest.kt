@@ -24,11 +24,12 @@ class ExampleRobolectricTest {
     val composeTestRule = createComposeRule()
 
     @Test
-    fun appMetadataAndFiveNavigationTabsArePresent() {
+    fun appMetadataAndSixNavigationTabsArePresent() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         assertEquals("Celestial Sextant", context.getString(R.string.app_name))
-        assertEquals(5, SextantTab.entries.size)
-        assertTrue(SextantTab.entries.any { it == SextantTab.HELP && it.label == "Help" })
+        assertEquals(6, SextantTab.entries.size)
+        assertTrue(SextantTab.entries.any { it == SextantTab.ALIGN && it.label == "Align" })
+        assertTrue(SextantTab.entries.any { it == SextantTab.GUIDE && it.label == "Guide" })
     }
 
     @Test

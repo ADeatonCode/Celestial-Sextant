@@ -433,4 +433,227 @@ object CelestialFixSolver {
         if (l < 0.0) l += 360.0
         return l - 180.0
     }
+
+    /**
+     * Simultaneous 3-body linearized least-squares hook solving for (ΔLat, ΔLon, Δb),
+     * where Δb absorbs any constant residual elevation bias remaining after the 180° roll-flip.
+     *
+     * Requires 3+ sights captured within [maxWindowSec] (default 180s) across wide azimuths.
+     * Normal equations solve N · [ΔLat°, ΔLon°·cos(Lat), Δb°]^T = A^T · (Ho - Hc).
+     */
+    fun solveThreeBodyFix(
+        sights: List<SightRecord>,
+        assumedLatDeg: Double = sights.firstOrNull()?.phoneLat ?: 0.0,
+        assumedLonDeg: Double = sights.firstOrNull()?.phoneLon ?: 0.0,
+        maxWindowSec: Long = 180L
+    ): ThreeBodyBiasFixSolution {
+        if (sights.size < 3) {
+            return ThreeBodyBiasFixSolution(
+                converged = false,
+                sightCount = sights.size,
+                timeSpanSec = 0.0,
+                azimuthSpreadDeg = 0.0,
+                assumedLatDeg = assumedLatDeg,
+                assumedLonDeg = assumedLonDeg,
+                improvedLatDeg = assumedLatDeg,
+                improvedLonDeg = assumedLonDeg,
+                deltaLatDeg = 0.0,
+                deltaLonDeg = 0.0,
+                deltaBiasDeg = 0.0,
+                deltaBiasArcMin = 0.0,
+                rmsResidualArcMin = 0.0,
+                matrixDeterminant = 0.0,
+                statusMessage = "Need at least 3 sights (have ${sights.size})."
+            )
+        }
+
+        val minT = sights.minOf { it.observedAtEpochMs }
+        val maxT = sights.maxOf { it.observedAtEpochMs }
+        val timeSpanSec = ((maxT - minT).coerceAtLeast(0L)) / 1000.0
+        if (timeSpanSec > maxWindowSec.toDouble()) {
+            return ThreeBodyBiasFixSolution(
+                converged = false,
+                sightCount = sights.size,
+                timeSpanSec = timeSpanSec,
+                azimuthSpreadDeg = 0.0,
+                assumedLatDeg = assumedLatDeg,
+                assumedLonDeg = assumedLonDeg,
+                improvedLatDeg = assumedLatDeg,
+                improvedLonDeg = assumedLonDeg,
+                deltaLatDeg = 0.0,
+                deltaLonDeg = 0.0,
+                deltaBiasDeg = 0.0,
+                deltaBiasArcMin = 0.0,
+                rmsResidualArcMin = 0.0,
+                matrixDeterminant = 0.0,
+                statusMessage = String.format(
+                    java.util.Locale.US,
+                    "Sights span %.0fs (exceeds %ds simultaneous window).",
+                    timeSpanSec,
+                    maxWindowSec
+                )
+            )
+        }
+
+        val initialLat = assumedLatDeg.coerceIn(-85.0, 85.0)
+        val initialLon = wrapLongitude(assumedLonDeg)
+        var curLat = initialLat
+        var curLon = initialLon
+        var curBiasDeg = 0.0
+        var lastDet = 0.0
+        var azSpread = 0.0
+        var converged = false
+
+        // Up to 6 Gauss-Newton steps for clean convergence on (ΔLat, ΔLon, Δb).
+        for (iter in 1..6) {
+            val n = Array(3) { DoubleArray(3) }
+            val rhs = DoubleArray(3)
+            val znList = mutableListOf<Double>()
+
+            for (sight in sights) {
+                val (_, hcDeg, znDeg) = computeHcAndZn(curLat, curLon, sight.ghaDeg, sight.decDeg)
+                znList += znDeg
+                val znRad = znDeg * DEG_TO_RAD
+                val row = doubleArrayOf(cos(znRad), sin(znRad), 1.0)
+                val residualDeg = (sight.observedAltDeg - curBiasDeg) - hcDeg
+
+                for (r in 0..2) {
+                    rhs[r] += row[r] * residualDeg
+                    for (c in 0..2) {
+                        n[r][c] += row[r] * row[c]
+                    }
+                }
+            }
+            azSpread = computeMaxAzimuthSpreadDeg(znList)
+            lastDet = determinant3x3(n)
+            if (abs(lastDet) < 1e-6) {
+                return ThreeBodyBiasFixSolution(
+                    converged = false,
+                    sightCount = sights.size,
+                    timeSpanSec = timeSpanSec,
+                    azimuthSpreadDeg = azSpread,
+                    assumedLatDeg = initialLat,
+                    assumedLonDeg = initialLon,
+                    improvedLatDeg = curLat,
+                    improvedLonDeg = curLon,
+                    deltaLatDeg = curLat - initialLat,
+                    deltaLonDeg = wrapLongitude(curLon - initialLon),
+                    deltaBiasDeg = curBiasDeg,
+                    deltaBiasArcMin = curBiasDeg * 60.0,
+                    rmsResidualArcMin = 0.0,
+                    matrixDeterminant = lastDet,
+                    statusMessage = "Sights too tightly grouped in azimuth to separate Δb."
+                )
+            }
+
+            val step = solveLinear3x3(n, rhs) ?: break
+            val cosLat = cos(curLat * DEG_TO_RAD).coerceAtLeast(0.08)
+            val dLat = step[0].coerceIn(-10.0, 10.0)
+            val dLon = (step[1] / cosLat).coerceIn(-10.0 / cosLat, 10.0 / cosLat)
+            val dBias = step[2].coerceIn(-5.0, 5.0)
+
+            curLat = (curLat + dLat).coerceIn(-89.5, 89.5)
+            curLon = wrapLongitude(curLon + dLon)
+            curBiasDeg += dBias
+
+            if (abs(dLat) < 1e-5 && abs(dLon) < 1e-5 && abs(dBias) < 1e-5) {
+                converged = true
+                break
+            }
+            if (iter == 6) converged = true
+        }
+
+        val finalResSq = sights.map { sight ->
+            val (_, hcDeg, _) = computeHcAndZn(curLat, curLon, sight.ghaDeg, sight.decDeg)
+            val errMin = (sight.observedAltDeg - curBiasDeg - hcDeg) * 60.0
+            errMin * errMin
+        }.average()
+        val rmsArcMin = sqrt(finalResSq)
+
+        return ThreeBodyBiasFixSolution(
+            converged = converged,
+            sightCount = sights.size,
+            timeSpanSec = timeSpanSec,
+            azimuthSpreadDeg = azSpread,
+            assumedLatDeg = initialLat,
+            assumedLonDeg = initialLon,
+            improvedLatDeg = curLat,
+            improvedLonDeg = curLon,
+            deltaLatDeg = curLat - initialLat,
+            deltaLonDeg = wrapLongitude(curLon - initialLon),
+            deltaBiasDeg = curBiasDeg,
+            deltaBiasArcMin = curBiasDeg * 60.0,
+            rmsResidualArcMin = rmsArcMin,
+            matrixDeterminant = lastDet,
+            statusMessage = String.format(
+                java.util.Locale.US,
+                "3×3 solve: Δb %+.1f' • RMS %.1f' • spread %.0f°",
+                curBiasDeg * 60.0,
+                rmsArcMin,
+                azSpread
+            )
+        )
+    }
+
+    private fun computeMaxAzimuthSpreadDeg(azimuthsDeg: List<Double>): Double {
+        if (azimuthsDeg.size < 2) return 0.0
+        val sorted = azimuthsDeg.map { AlmanacEngine.normalizeDegrees(it) }.sorted()
+        var maxGap = 0.0
+        for (i in 0 until sorted.size - 1) {
+            maxGap = kotlin.math.max(maxGap, sorted[i + 1] - sorted[i])
+        }
+        val wrapGap = (360.0 - sorted.last()) + sorted.first()
+        maxGap = kotlin.math.max(maxGap, wrapGap)
+        return (360.0 - maxGap).coerceIn(0.0, 360.0)
+    }
+
+    private fun determinant3x3(m: Array<DoubleArray>): Double =
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+            m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+            m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+
+    private fun solveLinear3x3(aIn: Array<DoubleArray>, bIn: DoubleArray): DoubleArray? {
+        val a = Array(3) { r -> doubleArrayOf(aIn[r][0], aIn[r][1], aIn[r][2], bIn[r]) }
+        for (col in 0..2) {
+            var pivot = col
+            for (r in col + 1..2) {
+                if (abs(a[r][col]) > abs(a[pivot][col])) pivot = r
+            }
+            if (abs(a[pivot][col]) < 1e-12) return null
+            if (pivot != col) {
+                val tmp = a[col]
+                a[col] = a[pivot]
+                a[pivot] = tmp
+            }
+            val div = a[col][col]
+            for (j in col..3) a[col][j] /= div
+            for (r in 0..2) {
+                if (r == col) continue
+                val factor = a[r][col]
+                for (j in col..3) a[r][j] -= factor * a[col][j]
+            }
+        }
+        return doubleArrayOf(a[0][3], a[1][3], a[2][3])
+    }
 }
+
+/**
+ * Result of the 3-body simultaneous linearized least-squares fix solving for (ΔLat, ΔLon, Δb).
+ */
+data class ThreeBodyBiasFixSolution(
+    val converged: Boolean,
+    val sightCount: Int,
+    val timeSpanSec: Double,
+    val azimuthSpreadDeg: Double,
+    val assumedLatDeg: Double,
+    val assumedLonDeg: Double,
+    val improvedLatDeg: Double,
+    val improvedLonDeg: Double,
+    val deltaLatDeg: Double,
+    val deltaLonDeg: Double,
+    val deltaBiasDeg: Double,
+    val deltaBiasArcMin: Double,
+    val rmsResidualArcMin: Double,
+    val matrixDeterminant: Double,
+    val statusMessage: String
+)
