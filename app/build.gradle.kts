@@ -13,11 +13,11 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.adeaton.celestialsextant"
+    applicationId = "com.aistudio.celestialsextant.mrxvkp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 33
-    versionName = "33.0"
+    versionCode = 34
+    versionName = "34.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
