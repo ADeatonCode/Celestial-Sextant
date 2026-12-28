@@ -790,12 +790,12 @@ object AlmanacEngine {
         val raJ2000Deg = normalizeDegrees(atan2(yEq0, xEq0) * RAD_TO_DEG)
         val decJ2000Deg = asin((zEq0 / distAu).coerceIn(-1.0, 1.0)) * RAD_TO_DEG
 
-        // Rigorous IAU precession from J2000.0 to epoch of date + nutation + annual aberration (Meeus Ch. 33)
+        // Rigorous IAU precession from J2000.0 to epoch of date + nutation only.
+        // Light-time subtraction xp(t - tau) - xe(t) already incorporates planetary aberration.
         val (raPrecessed, decPrecessed) = precessJ2000ToDate(raJ2000Deg, decJ2000Deg, t)
-        val (raApp, decApp) = applyNutationAndAberration(
+        val (raApp, decApp) = applyNutationOnly(
             raDeg = raPrecessed,
             decDeg = decPrecessed,
-            t = t,
             dPsiDeg = dPsiDeg,
             dEpsDeg = dEpsDeg,
             epsDeg = eps
@@ -871,6 +871,22 @@ object AlmanacEngine {
         val raDeg = normalizeDegrees((atan2(a, b) + z) * RAD_TO_DEG)
         val decDeg = asin(c.coerceIn(-1.0, 1.0)) * RAD_TO_DEG
         return raDeg to decDeg
+    }
+
+    private fun applyNutationOnly(
+        raDeg: Double,
+        decDeg: Double,
+        dPsiDeg: Double,
+        dEpsDeg: Double,
+        epsDeg: Double
+    ): Pair<Double, Double> {
+        val raRad = raDeg * DEG_TO_RAD
+        val decRad = decDeg * DEG_TO_RAD
+        val epsRad = epsDeg * DEG_TO_RAD
+        val dRaNut = (cos(epsRad) + sin(epsRad) * sin(raRad) * tan(decRad)) * dPsiDeg -
+            (cos(raRad) * tan(decRad)) * dEpsDeg
+        val dDecNut = (sin(epsRad) * cos(raRad)) * dPsiDeg + sin(raRad) * dEpsDeg
+        return normalizeDegrees(raDeg + dRaNut) to (decDeg + dDecNut).coerceIn(-89.999, 89.999)
     }
 
     private fun applyNutationAndAberration(

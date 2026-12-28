@@ -93,7 +93,8 @@ fun DebugBenchmarkScreen(
             accelThresholdMps2 = settings.stillnessAccelThresholdMps2,
             gyroThresholdRadPerSec = settings.stillnessGyroThresholdRadPerSec,
             minQuietSamples = 5,
-            abaWindowSec = settings.abaWindowSec
+            abaWindowSec = settings.abaWindowSec,
+            burstDurationMs = settings.burstDurationMs
         )
     }
 

@@ -8,6 +8,7 @@ import android.hardware.SensorManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import android.util.Log
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
@@ -78,6 +79,10 @@ class PoseHistoryBuffer(private val maxSamples: Int = 96) {
         }
     }
 
+    fun latestTimestampNs(): Long? = synchronized(lock) {
+        samples.lastOrNull()?.timestampNs
+    }
+
     /**
      * Looks up (and smoothly blends between) the two nearest sensor poses around [targetTimestampNs].
      * Returns null if the camera uses a different clock base (> 2 seconds outside our buffer).
@@ -116,6 +121,105 @@ class PoseHistoryBuffer(private val maxSamples: Int = 96) {
             }
             return last.pose
         }
+    }
+}
+
+/**
+ * Detects when camera frames come from a different clock base than the IMU
+ * (e.g. non-REALTIME / UNKNOWN camera timestamp sources) and tracks a tightened
+ * nanosecond offset to map camera shutter times into the IMU pose buffer.
+ */
+class CameraClockOffsetTracker(
+    private val maxClockGapNs: Long = MAX_CLOCK_GAP_NS,
+    private val estimatedPipelineLatencyNs: Long = ESTIMATED_PIPELINE_LATENCY_NS,
+    private val relockMismatchStreak: Int = RELOCK_MISMATCH_STREAK
+) {
+    private val lock = Any()
+    private var seenRealtime: Boolean = false
+    private var offsetActiveInternal: Boolean = false
+    private var offsetNsInternal: Long = 0L
+    private var minObservedDeltaNs: Long = 0L
+    private var mismatchStreak: Int = 0
+
+    val isOffsetActive: Boolean
+        get() = synchronized(lock) { offsetActiveInternal }
+
+    val offsetNs: Long
+        get() = synchronized(lock) { offsetNsInternal }
+
+    fun alignToImuClock(cameraTimestampNs: Long, imuNowNs: Long): Long {
+        if (cameraTimestampNs <= 0L || imuNowNs <= 0L) return cameraTimestampNs
+        synchronized(lock) {
+            val rawDeltaNs = imuNowNs - cameraTimestampNs
+
+            if (!offsetActiveInternal) {
+                if (abs(rawDeltaNs) <= maxClockGapNs) {
+                    seenRealtime = true
+                    mismatchStreak = 0
+                    return cameraTimestampNs
+                }
+                if (!seenRealtime) {
+                    lockOffset(rawDeltaNs)
+                    return cameraTimestampNs + offsetNsInternal
+                }
+                mismatchStreak += 1
+                if (mismatchStreak >= relockMismatchStreak) {
+                    lockOffset(rawDeltaNs)
+                    return cameraTimestampNs + offsetNsInternal
+                }
+                return cameraTimestampNs
+            }
+
+            val alignedTs = cameraTimestampNs + offsetNsInternal
+            val alignedDeltaNs = imuNowNs - alignedTs
+            if (abs(alignedDeltaNs) > maxClockGapNs) {
+                mismatchStreak += 1
+                if (mismatchStreak >= relockMismatchStreak) {
+                    if (abs(rawDeltaNs) <= maxClockGapNs) {
+                        clearOffsetLocked()
+                        seenRealtime = true
+                        return cameraTimestampNs
+                    }
+                    lockOffset(rawDeltaNs)
+                    return cameraTimestampNs + offsetNsInternal
+                }
+                return alignedTs
+            }
+
+            mismatchStreak = 0
+            if (rawDeltaNs < minObservedDeltaNs) {
+                minObservedDeltaNs = rawDeltaNs
+                offsetNsInternal = rawDeltaNs - estimatedPipelineLatencyNs
+            }
+            return cameraTimestampNs + offsetNsInternal
+        }
+    }
+
+    fun reset() {
+        synchronized(lock) {
+            seenRealtime = false
+            clearOffsetLocked()
+        }
+    }
+
+    private fun lockOffset(rawDeltaNs: Long) {
+        offsetActiveInternal = true
+        minObservedDeltaNs = rawDeltaNs
+        offsetNsInternal = rawDeltaNs - estimatedPipelineLatencyNs
+        mismatchStreak = 0
+    }
+
+    private fun clearOffsetLocked() {
+        offsetActiveInternal = false
+        offsetNsInternal = 0L
+        minObservedDeltaNs = 0L
+        mismatchStreak = 0
+    }
+
+    companion object {
+        const val MAX_CLOCK_GAP_NS: Long = 2_000_000_000L
+        const val ESTIMATED_PIPELINE_LATENCY_NS: Long = 65_000_000L
+        const val RELOCK_MISMATCH_STREAK: Int = 2
     }
 }
 
@@ -467,6 +571,9 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
     private var gravityAltDeg: Double = 0.0
     private var gravityRollDeg: Double = 0.0
     private val poseHistory = PoseHistoryBuffer()
+    private val cameraClockTracker = CameraClockOffsetTracker()
+    @Volatile
+    private var loggedClockOffsetActive: Boolean = false
 
     private var lastGyroTimestampNs: Long = 0L
     private var lastUpdateTimestampNs: Long = 0L
@@ -538,6 +645,8 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
             hasRotationSample = false
             hasGameRotationSample = false
             poseHistory.clear()
+            cameraClockTracker.reset()
+            loggedClockOffsetActive = false
             gameRotationVector?.let {
                 sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
             }
@@ -560,8 +669,23 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
     }
 
     // Returns the phone's exact interpolated tilt at a camera frame's shutter timestamp.
-    fun samplePoseAtTimestampNs(targetTimestampNs: Long): BackCameraPose? =
-        poseHistory.sampleAt(targetTimestampNs)
+    fun samplePoseAtTimestampNs(targetTimestampNs: Long): BackCameraPose? {
+        val imuNowNs = poseHistory.latestTimestampNs() ?: return null
+        val alignedNs = cameraClockTracker.alignToImuClock(targetTimestampNs, imuNowNs)
+        val offsetActive = cameraClockTracker.isOffsetActive
+        if (offsetActive != loggedClockOffsetActive) {
+            loggedClockOffsetActive = offsetActive
+            if (offsetActive) {
+                Log.i(
+                    "SextantSensorEngine",
+                    "Detected non-REALTIME camera clock; applying offset ${cameraClockTracker.offsetNs / 1_000_000L} ms"
+                )
+            } else {
+                Log.i("SextantSensorEngine", "Camera clock returned to REALTIME base; cleared offset")
+            }
+        }
+        return poseHistory.sampleAt(alignedNs)
+    }
 
     // Captures a single hardware-timestamped IMU snapshot for stillness gating and benchmark tests.
     fun currentBurstSample(): BurstImuSample {

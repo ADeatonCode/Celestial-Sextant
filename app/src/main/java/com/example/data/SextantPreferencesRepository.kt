@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.almanac.AlmanacStandard
+import com.example.sensors.SeaStateProfile
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -38,6 +39,8 @@ data class SextantSettings(
     val abaFlipPoints: Int = 3,
     val abaWindowSec: Int = 60,
     val burstSampleCount: Int = 18,
+    val burstDurationMs: Long = 1000L,
+    val seaStateProfile: SeaStateProfile = SeaStateProfile.CALM_ASHORE,
     val stillnessAccelThresholdMps2: Double = 0.08,
     val stillnessGyroThresholdRadPerSec: Double = 0.02
 ) {
@@ -82,8 +85,10 @@ class SextantPreferencesRepository(context: Context) {
             abaFlipPoints = if ((prefs[KEY_ABA_FLIP_POINTS] ?: 3.0).toInt() == 2) 2 else 3,
             abaWindowSec = (prefs[KEY_ABA_WINDOW_SEC] ?: 60.0).toInt().coerceIn(20, 180),
             burstSampleCount = (prefs[KEY_BURST_SAMPLES] ?: 18.0).toInt().coerceIn(10, 30),
-            stillnessAccelThresholdMps2 = (prefs[KEY_STILLNESS_ACCEL] ?: 0.08).coerceIn(0.02, 0.50),
-            stillnessGyroThresholdRadPerSec = (prefs[KEY_STILLNESS_GYRO] ?: 0.02).coerceIn(0.005, 0.25)
+            burstDurationMs = (prefs[KEY_BURST_DURATION_MS] ?: 1000.0).toLong().coerceIn(1000L, 10000L),
+            seaStateProfile = SeaStateProfile.fromCode(prefs[KEY_SEA_STATE_PROFILE]),
+            stillnessAccelThresholdMps2 = (prefs[KEY_STILLNESS_ACCEL] ?: 0.08).coerceIn(0.02, 1.50),
+            stillnessGyroThresholdRadPerSec = (prefs[KEY_STILLNESS_GYRO] ?: 0.02).coerceIn(0.005, 0.40)
         )
     }
 
@@ -131,8 +136,10 @@ class SextantPreferencesRepository(context: Context) {
                 abaFlipPoints = if ((prefs[KEY_ABA_FLIP_POINTS] ?: 3.0).toInt() == 2) 2 else 3,
                 abaWindowSec = (prefs[KEY_ABA_WINDOW_SEC] ?: 60.0).toInt().coerceIn(20, 180),
                 burstSampleCount = (prefs[KEY_BURST_SAMPLES] ?: 18.0).toInt().coerceIn(10, 30),
-                stillnessAccelThresholdMps2 = (prefs[KEY_STILLNESS_ACCEL] ?: 0.08).coerceIn(0.02, 0.50),
-                stillnessGyroThresholdRadPerSec = (prefs[KEY_STILLNESS_GYRO] ?: 0.02).coerceIn(0.005, 0.25)
+                burstDurationMs = (prefs[KEY_BURST_DURATION_MS] ?: 1000.0).toLong().coerceIn(1000L, 10000L),
+                seaStateProfile = SeaStateProfile.fromCode(prefs[KEY_SEA_STATE_PROFILE]),
+                stillnessAccelThresholdMps2 = (prefs[KEY_STILLNESS_ACCEL] ?: 0.08).coerceIn(0.02, 1.50),
+                stillnessGyroThresholdRadPerSec = (prefs[KEY_STILLNESS_GYRO] ?: 0.02).coerceIn(0.005, 0.40)
             )
             val updated = transform(current)
             prefs[KEY_ALMANAC] = updated.almanacStandard.code
@@ -152,8 +159,10 @@ class SextantPreferencesRepository(context: Context) {
             prefs[KEY_ABA_FLIP_POINTS] = (if (updated.abaFlipPoints == 2) 2 else 3).toDouble()
             prefs[KEY_ABA_WINDOW_SEC] = updated.abaWindowSec.coerceIn(20, 180).toDouble()
             prefs[KEY_BURST_SAMPLES] = updated.burstSampleCount.coerceIn(10, 30).toDouble()
-            prefs[KEY_STILLNESS_ACCEL] = updated.stillnessAccelThresholdMps2.coerceIn(0.02, 0.50)
-            prefs[KEY_STILLNESS_GYRO] = updated.stillnessGyroThresholdRadPerSec.coerceIn(0.005, 0.25)
+            prefs[KEY_BURST_DURATION_MS] = updated.burstDurationMs.coerceIn(1000L, 10000L).toDouble()
+            prefs[KEY_SEA_STATE_PROFILE] = updated.seaStateProfile.code
+            prefs[KEY_STILLNESS_ACCEL] = updated.stillnessAccelThresholdMps2.coerceIn(0.02, 1.50)
+            prefs[KEY_STILLNESS_GYRO] = updated.stillnessGyroThresholdRadPerSec.coerceIn(0.005, 0.40)
         }
     }
 
@@ -177,6 +186,8 @@ class SextantPreferencesRepository(context: Context) {
         val KEY_ABA_FLIP_POINTS = doublePreferencesKey("aba_flip_points")
         val KEY_ABA_WINDOW_SEC = doublePreferencesKey("aba_window_sec")
         val KEY_BURST_SAMPLES = doublePreferencesKey("burst_sample_count")
+        val KEY_BURST_DURATION_MS = doublePreferencesKey("burst_duration_ms")
+        val KEY_SEA_STATE_PROFILE = stringPreferencesKey("sea_state_profile")
         val KEY_STILLNESS_ACCEL = doublePreferencesKey("stillness_accel_threshold_mps2")
         val KEY_STILLNESS_GYRO = doublePreferencesKey("stillness_gyro_threshold_rad_s")
     }

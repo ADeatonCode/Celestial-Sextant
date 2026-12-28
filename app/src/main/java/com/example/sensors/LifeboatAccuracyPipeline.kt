@@ -73,6 +73,62 @@ data class BurstImuSample(
 }
 
 /**
+ * Sea-state presets balancing stillness-gate acceptance against wave-period averaging.
+ * Wider thresholds keep bursts from rejecting every sample on a moving boat while longer
+ * windows average across swell periods.
+ */
+enum class SeaStateProfile(
+    val code: String,
+    val shortLabel: String,
+    val displayName: String,
+    val burstSampleCount: Int,
+    val burstDurationMs: Long,
+    val accelThresholdMps2: Double,
+    val gyroThresholdRadPerSec: Double,
+    val minAbaWindowSec: Int,
+    val description: String
+) {
+    CALM_ASHORE(
+        code = "CALM_ASHORE",
+        shortLabel = "Calm",
+        displayName = "Calm / Ashore",
+        burstSampleCount = 18,
+        burstDurationMs = 1000L,
+        accelThresholdMps2 = 0.08,
+        gyroThresholdRadPerSec = 0.020,
+        minAbaWindowSec = 60,
+        description = "Tight gate for ashore or glass-calm water (3 × 1 s bursts)."
+    ),
+    MODERATE_SWELL(
+        code = "MODERATE_SWELL",
+        shortLabel = "Swell",
+        displayName = "Moderate Swell",
+        burstSampleCount = 24,
+        burstDurationMs = 4000L,
+        accelThresholdMps2 = 0.35,
+        gyroThresholdRadPerSec = 0.080,
+        minAbaWindowSec = 90,
+        description = "Wider gate & 4 s averaging across chop or light swell (2 × 4 s)."
+    ),
+    ROUGH_SEAS(
+        code = "ROUGH_SEAS",
+        shortLabel = "Rough",
+        displayName = "Rough / Offshore",
+        burstSampleCount = 30,
+        burstDurationMs = 8000L,
+        accelThresholdMps2 = 0.85,
+        gyroThresholdRadPerSec = 0.160,
+        minAbaWindowSec = 120,
+        description = "Wide gate & 8 s averaging across a full ocean swell cycle (1 × 8 s)."
+    );
+
+    companion object {
+        fun fromCode(code: String?): SeaStateProfile =
+            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: CALM_ASHORE
+    }
+}
+
+/**
  * Configurable stillness and bracket timing limits for the Lifeboat accuracy pipeline.
  */
 data class StillnessGateConfig(
@@ -81,8 +137,16 @@ data class StillnessGateConfig(
     val gyroThresholdRadPerSec: Double = 0.02,
     val minQuietSamples: Int = 5,
     val abaWindowSec: Int = 60,
-    val rollToleranceDeg: Double = 14.0
-)
+    val rollToleranceDeg: Double = 14.0,
+    val burstDurationMs: Long = 1000L
+) {
+    val recommendedReadingCount: Int
+        get() = when {
+            burstDurationMs >= 6000L -> 1
+            burstDurationMs >= 2500L -> 2
+            else -> 3
+        }
+}
 
 /**
  * Result of applying the stillness gate to a single shot's burst samples.

@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.MyLocation
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
@@ -55,6 +56,7 @@ import com.example.R
 import com.example.almanac.AlmanacEngine
 import com.example.almanac.AlmanacStandard
 import com.example.data.SextantSettings
+import com.example.sensors.SeaStateProfile
 import com.example.ui.components.DampingWaveformCanvas
 import java.util.Locale
 
@@ -267,6 +269,49 @@ fun CalibrateScreen(
                             }
                         }
                     }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "Sea-State Profile",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    SingleChoiceSegmentedButtonRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("calibration_sea_state_selector")
+                    ) {
+                        SeaStateProfile.entries.forEachIndexed { idx, profile ->
+                            SegmentedButton(
+                                shape = SegmentedButtonDefaults.itemShape(
+                                    index = idx,
+                                    count = SeaStateProfile.entries.size
+                                ),
+                                selected = settings.seaStateProfile == profile,
+                                onClick = {
+                                    onUpdateCalibration { cur ->
+                                        cur.copy(
+                                            seaStateProfile = profile,
+                                            burstSampleCount = profile.burstSampleCount,
+                                            burstDurationMs = profile.burstDurationMs,
+                                            stillnessAccelThresholdMps2 = profile.accelThresholdMps2,
+                                            stillnessGyroThresholdRadPerSec = profile.gyroThresholdRadPerSec,
+                                            abaWindowSec = maxOf(cur.abaWindowSec, profile.minAbaWindowSec)
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.testTag("calibration_sea_state_${profile.code.lowercase()}")
+                            ) {
+                                Text(profile.shortLabel, maxLines = 1)
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = settings.seaStateProfile.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
                     Spacer(modifier = Modifier.height(8.dp))
                     SliderRow(
                         label = "A–B–A Bracket Window",
@@ -285,26 +330,62 @@ fun CalibrateScreen(
                         testTag = "calibration_burst_samples_slider"
                     )
                     SliderRow(
+                        label = "Burst Averaging Window",
+                        valueText = String.format(Locale.US, "%.1f s", settings.burstDurationMs / 1000.0),
+                        value = (settings.burstDurationMs / 1000.0).toFloat(),
+                        range = 1f..10f,
+                        onChange = { v ->
+                            val ms = (v * 1000f).toLong().coerceIn(1000L, 10000L)
+                            onUpdateCalibration { it.copy(burstDurationMs = ms) }
+                        },
+                        testTag = "calibration_burst_duration_slider"
+                    )
+                    SliderRow(
                         label = "Accel Stillness Gate (| |a|−g |)",
                         valueText = String.format(Locale.US, "%.2f m/s²", settings.stillnessAccelThresholdMps2),
-                        value = settings.stillnessAccelThresholdMps2.toFloat(),
-                        range = 0.02f..0.50f,
+                        value = settings.stillnessAccelThresholdMps2.toFloat().coerceIn(0.02f, 1.50f),
+                        range = 0.02f..1.50f,
                         onChange = { v -> onUpdateCalibration { it.copy(stillnessAccelThresholdMps2 = v.toDouble()) } },
                         testTag = "calibration_accel_gate_slider"
                     )
                     SliderRow(
                         label = "Gyro Stillness Gate (|ω|)",
                         valueText = String.format(Locale.US, "%.3f rad/s", settings.stillnessGyroThresholdRadPerSec),
-                        value = settings.stillnessGyroThresholdRadPerSec.toFloat(),
-                        range = 0.005f..0.25f,
+                        value = settings.stillnessGyroThresholdRadPerSec.toFloat().coerceIn(0.005f, 0.40f),
+                        range = 0.005f..0.40f,
                         onChange = { v -> onUpdateCalibration { it.copy(stillnessGyroThresholdRadPerSec = v.toDouble()) } },
                         testTag = "calibration_gyro_gate_slider"
                     )
                     Text(
-                        text = "Each shot requires at least 5 quiet burst samples to pass. Tight defaults (0.08 m/s², 0.020 rad/s) target 3–10' repeatability ashore or braced on deck.",
+                        text = "Each shot requires at least 5 accepted burst samples. Use Calm (0.08 m/s², 1 s) ashore; Swell (0.35 m/s², 4 s) or Rough (0.85 m/s², 8 s) on a moving boat.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gravity_horizon_warning_note")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                            Text(
+                                text = "Wave heave, boat turns, and lateral acceleration tilt a gravity-referenced artificial horizon even when averaged over wave periods. Shoot on a steady course when possible and cross-check with multiple sights.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
                 }
             }
 
@@ -354,7 +435,7 @@ fun CalibrateScreen(
             item {
                 CalibrationCard(title = "Sight Reduction Corrections (Ha → Ho)") {
                     Text(
-                        text = "Built-in gravity artificial horizon (Dip = 0'). Calibrated altitude is Ha directly.",
+                        text = "Built-in gravity artificial horizon (Dip = 0'). Calibrated altitude is Ha directly. Note: wave and turn acceleration tilt gravity away from true vertical.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.secondary
                     )

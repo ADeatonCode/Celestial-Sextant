@@ -26,8 +26,8 @@ class CelestialNavigationUnitTest {
         val usno = AlmanacEngine.computeEphemeris(sun, epochMs, AlmanacStandard.USNO)
         val imcce = AlmanacEngine.computeEphemeris(sun, epochMs, AlmanacStandard.IMCCE)
 
-        // Sun declination at Dec 21 solstice is near -23.44°
-        assertEquals(-23.44, usno.decDeg, 0.15)
+        // Sun declination on 2026-12-21 12:00 UTC (~8.8h before solstice peak at -23° 26.2')
+        assertEquals(-23.435, usno.decDeg, 0.005)
         assertEquals(usno.decDeg, imcce.decDeg, 1e-6)
         assertTrue("Sun SD should be ~16.2' near perihelion", usno.semiDiameterArcMin in 16.0..16.4)
         assertTrue("GHA must be in [0, 360)", usno.ghaDeg in 0.0..360.0)
@@ -1846,5 +1846,149 @@ class CelestialNavigationUnitTest {
         val recoveredErrorSec = (wrongWatchEpochMs - solved!!) / 1000.0
         assertEquals(watchFastSec, recoveredErrorSec, 2.0)
     }
+
+    @Test
+    fun seaStateProfilesAdaptThresholdsAndWavePeriodWindows() {
+        val g = com.example.sensors.STANDARD_GRAVITY_MPS2
+        val boatSamples = (0 until 10).map { i ->
+            com.example.sensors.BurstImuSample(
+                timestampNs = i * 250_000_000L,
+                altitudeDeg = 40.0 + if (i % 2 == 0) 0.1 else -0.1,
+                azimuthDeg = 180.0,
+                opticalRollDeg = 0.0,
+                accelNormMps2 = g + 0.25,
+                gyroNormRadPerSec = 0.05
+            )
+        }
+
+        val calmCfg = com.example.sensors.StillnessGateConfig(
+            burstSampleCount = com.example.sensors.SeaStateProfile.CALM_ASHORE.burstSampleCount,
+            accelThresholdMps2 = com.example.sensors.SeaStateProfile.CALM_ASHORE.accelThresholdMps2,
+            gyroThresholdRadPerSec = com.example.sensors.SeaStateProfile.CALM_ASHORE.gyroThresholdRadPerSec,
+            burstDurationMs = com.example.sensors.SeaStateProfile.CALM_ASHORE.burstDurationMs
+        )
+        val swellCfg = com.example.sensors.StillnessGateConfig(
+            burstSampleCount = com.example.sensors.SeaStateProfile.MODERATE_SWELL.burstSampleCount,
+            accelThresholdMps2 = com.example.sensors.SeaStateProfile.MODERATE_SWELL.accelThresholdMps2,
+            gyroThresholdRadPerSec = com.example.sensors.SeaStateProfile.MODERATE_SWELL.gyroThresholdRadPerSec,
+            burstDurationMs = com.example.sensors.SeaStateProfile.MODERATE_SWELL.burstDurationMs
+        )
+        val roughCfg = com.example.sensors.StillnessGateConfig(
+            burstSampleCount = com.example.sensors.SeaStateProfile.ROUGH_SEAS.burstSampleCount,
+            accelThresholdMps2 = com.example.sensors.SeaStateProfile.ROUGH_SEAS.accelThresholdMps2,
+            gyroThresholdRadPerSec = com.example.sensors.SeaStateProfile.ROUGH_SEAS.gyroThresholdRadPerSec,
+            burstDurationMs = com.example.sensors.SeaStateProfile.ROUGH_SEAS.burstDurationMs
+        )
+
+        assertEquals(3, calmCfg.recommendedReadingCount)
+        assertEquals(2, swellCfg.recommendedReadingCount)
+        assertEquals(1, roughCfg.recommendedReadingCount)
+
+        assertFalse(com.example.sensors.LifeboatAccuracyMath.evaluateBurstStillness(boatSamples, calmCfg).passed)
+        assertTrue(com.example.sensors.LifeboatAccuracyMath.evaluateBurstStillness(boatSamples, swellCfg).passed)
+        assertTrue(com.example.sensors.LifeboatAccuracyMath.evaluateBurstStillness(boatSamples, roughCfg).passed)
+        assertEquals(
+            com.example.sensors.SeaStateProfile.CALM_ASHORE,
+            com.example.sensors.SeaStateProfile.fromCode("UNKNOWN")
+        )
+    }
+
+    @Test
+    fun cameraClockOffsetTrackerPassesThroughRealtimeAndIgnoresSingleStall() {
+        val tracker = com.example.sensors.CameraClockOffsetTracker()
+        val imuNowNs = 100_000_000_000L
+        val realtimeCamNs = imuNowNs - 80_000_000L
+
+        val aligned1 = tracker.alignToImuClock(realtimeCamNs, imuNowNs)
+        assertEquals(realtimeCamNs, aligned1)
+        assertFalse(tracker.isOffsetActive)
+        assertEquals(0L, tracker.offsetNs)
+
+        // Single stalled frame >2s behind on a confirmed REALTIME clock must not lock an offset.
+        val stalledCamNs = imuNowNs - 2_500_000_000L
+        val alignedStall = tracker.alignToImuClock(stalledCamNs, imuNowNs)
+        assertEquals(stalledCamNs, alignedStall)
+        assertFalse(tracker.isOffsetActive)
+    }
+
+    @Test
+    fun cameraClockOffsetTrackerDetectsUnknownBaseTightensAndLooksBackInPoseBuffer() {
+        val tracker = com.example.sensors.CameraClockOffsetTracker()
+        val buffer = com.example.sensors.PoseHistoryBuffer(maxSamples = 64)
+        val clockShiftNs = 3_600_000_000_000L // +1 hour offset between IMU and camera clocks
+        val baseImuNs = 5_000_000_000_000L
+
+        // Populate poses from t = 0..400 ms where altitude rises linearly by 1° per 100 ms.
+        for (step in 0..8) {
+            val tMs = step * 50L
+            buffer.add(
+                baseImuNs + tMs * 1_000_000L,
+                com.example.sensors.BackCameraPose(
+                    altitudeDeg = 40.0 + tMs / 100.0,
+                    azimuthDeg = 180.0,
+                    rollDeg = 0.0
+                )
+            )
+        }
+
+        // Frame 1: shutter at 120 ms, arrives at 200 ms (80 ms pipeline latency) on shifted clock base.
+        val frame1CamNs = (baseImuNs + 120_000_000L) - clockShiftNs
+        val frame1ImuNowNs = baseImuNs + 200_000_000L
+        val aligned1 = tracker.alignToImuClock(frame1CamNs, frame1ImuNowNs)
+        assertTrue(tracker.isOffsetActive)
+        // offset = (clockShift + 80ms) - 65ms = clockShift + 15ms
+        assertEquals(clockShiftNs + 15_000_000L, tracker.offsetNs)
+        assertEquals(baseImuNs + 135_000_000L, aligned1)
+
+        // Frame 2: faster frame, shutter at 200 ms, arrives at 250 ms (50 ms latency) -> tightens offset.
+        val frame2CamNs = (baseImuNs + 200_000_000L) - clockShiftNs
+        val frame2ImuNowNs = baseImuNs + 250_000_000L
+        val aligned2 = tracker.alignToImuClock(frame2CamNs, frame2ImuNowNs)
+        // offset tightens to (clockShift + 50ms) - 65ms = clockShift - 15ms
+        assertEquals(clockShiftNs - 15_000_000L, tracker.offsetNs)
+        assertEquals(baseImuNs + 185_000_000L, aligned2)
+
+        // Frame 3: GC stall, shutter at 250 ms, arrives at 400 ms (150 ms latency) -> must NOT shift offset,
+        // and must look back accurately in PoseHistoryBuffer instead of returning null.
+        val frame3CamNs = (baseImuNs + 250_000_000L) - clockShiftNs
+        val frame3ImuNowNs = baseImuNs + 400_000_000L
+        val aligned3 = tracker.alignToImuClock(frame3CamNs, frame3ImuNowNs)
+        assertEquals(clockShiftNs - 15_000_000L, tracker.offsetNs)
+        assertEquals(baseImuNs + 235_000_000L, aligned3)
+
+        val pose = buffer.sampleAt(aligned3)
+        assertNotNull(pose)
+        assertEquals(42.35, pose!!.altitudeDeg, 1e-6)
+    }
+
+    @Test
+    fun cameraClockOffsetTrackerRelocksAfterDeepSleepDrift() {
+        val tracker = com.example.sensors.CameraClockOffsetTracker()
+        val initialShiftNs = 500_000_000_000L
+        val imuNow1 = 2_000_000_000_000L
+        val cam1 = (imuNow1 - 65_000_000L) - initialShiftNs
+        tracker.alignToImuClock(cam1, imuNow1)
+        assertEquals(initialShiftNs, tracker.offsetNs)
+
+        // Simulate 10s deep-sleep divergence between monotonic camera clock and elapsedRealtime IMU clock.
+        val postSleepShiftNs = initialShiftNs + 10_000_000_000L
+        val imuNow2 = imuNow1 + 15_000_000_000L
+        val cam2 = (imuNow2 - 65_000_000L) - postSleepShiftNs
+        // 1st mismatched frame keeps previous offset awaiting confirmation.
+        tracker.alignToImuClock(cam2, imuNow2)
+        assertEquals(initialShiftNs, tracker.offsetNs)
+
+        // 2nd consecutive mismatched frame re-locks onto the new post-sleep offset.
+        val cam3 = (imuNow2 + 33_000_000L - 65_000_000L) - postSleepShiftNs
+        val aligned3 = tracker.alignToImuClock(cam3, imuNow2 + 33_000_000L)
+        assertEquals(postSleepShiftNs, tracker.offsetNs)
+        assertEquals(imuNow2 + 33_000_000L - 65_000_000L, aligned3)
+
+        // Verify reset clears locked offset.
+        tracker.reset()
+        assertFalse(tracker.isOffsetActive)
+        assertEquals(0L, tracker.offsetNs)
+    }
 }
+
 
