@@ -7,9 +7,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.almanac.AlmanacEngine
 import com.example.almanac.AlmanacStandard
 import com.example.almanac.AltitudeCorrectionBreakdown
+import com.example.almanac.BodyCategory
 import com.example.almanac.CelestialBody
 import com.example.almanac.EphemerisData
 import com.example.almanac.ObservedLimb
+import com.example.ui.components.ManualSightEntry
 import com.example.data.FixSessionRecord
 import com.example.data.LocalOfflineSightStore
 import com.example.data.SextantPreferencesRepository
@@ -37,6 +39,7 @@ import com.example.sensors.OneBodyAlignSolution
 import com.example.sensors.OpticalLockState
 import com.example.sensors.PhoneLocationState
 import com.example.sensors.PhoneLocationTracker
+import com.example.sensors.SeaStateProfile
 import com.example.sensors.SensorTelemetry
 import com.example.sensors.SextantSensorEngine
 import com.example.sensors.SightConfidenceTier
@@ -1242,6 +1245,64 @@ class SextantViewModel(
         }
     }
 
+    /**
+     * One-tap compass fix: slides the AR star labels left or right so your chosen star
+     * sits right on the center ring. It does NOT change your up-and-down height calibration.
+     */
+    fun snapArAzimuthToSelectedTarget() {
+        val prefs = settings.value
+        val body = _selectedBody.value
+        val nowMs = System.currentTimeMillis()
+        val phoneLoc = locationTracker.locationState.value
+        val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
+        val refLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
+        val eph = AlmanacEngine.computeEphemeris(body, nowMs, prefs.almanacStandard)
+        val (_, _, trueZnDeg) = CelestialFixSolver.computeHcAndZn(
+            latDeg = refLat,
+            lonDeg = refLon,
+            ghaDeg = eph.ghaDeg,
+            decDeg = eph.decDeg
+        )
+        val opt = _opticalLockState.value
+        val opticalFresh = opt.enabled && opt.isLocked &&
+            (nowMs - opt.timestampMs) in 0L..SightCaptureMath.MAX_OPTICAL_LOCK_AGE_MS
+        val rawAzDeg = if (opticalFresh) opt.compensatedAzDeg else sensorEngine.telemetry.value.fusedAzimuthDeg
+        val newBiasDeg = BackCameraOrientationMath.wrapSignedDegrees(trueZnDeg - rawAzDeg)
+        val bodyLabel = body.displayName(prefs.almanacStandard)
+        viewModelScope.launch {
+            preferencesRepository.updateSettings {
+                it.copy(azimuthBiasDeg = newBiasDeg.coerceIn(-180.0, 180.0))
+            }
+            _statusBanner.value = String.format(
+                Locale.US,
+                "AR snapped to %s (shift %+.1f°). Neighboring stars should line up now.",
+                bodyLabel,
+                newBiasDeg
+            )
+        }
+    }
+
+    /**
+     * Switches between Calm, Swell, and Rough shake limits without throwing away Shot A,
+     * so you can retry Shot B right away if your hands were shaking a little.
+     */
+    fun applySeaStateProfile(profile: SeaStateProfile) {
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { cur ->
+                cur.copy(
+                    seaStateProfile = profile,
+                    burstSampleCount = profile.burstSampleCount,
+                    burstDurationMs = profile.burstDurationMs,
+                    stillnessAccelThresholdMps2 = profile.accelThresholdMps2,
+                    stillnessGyroThresholdRadPerSec = profile.gyroThresholdRadPerSec,
+                    abaWindowSec = maxOf(cur.abaWindowSec, profile.minAbaWindowSec)
+                )
+            }
+            _abaState.value = _abaState.value.copy(lastRejectionMessage = null)
+            _statusBanner.value = "${profile.displayName} preset active — ready to shoot ${_abaState.value.nextStep.shortLabel}."
+        }
+    }
+
     fun resetOpticalCalibration() {
         _micrometerTrimDeg.value = 0.0
         _threeStarAlignPoints.value = emptyList()
@@ -1422,9 +1483,12 @@ class SextantViewModel(
             burstDurationMs = prefs.burstDurationMs
         )
 
-        // Check optical-axis roll alignment before starting the burst (warn if badly misaligned).
-        val liveRollDeg = sensorEngine.telemetry.value.opticalRollDeg
-        if (!LifeboatAccuracyMath.isRollAligned(liveRollDeg, step, config.rollToleranceDeg)) {
+        // Check optical-axis roll alignment before starting the burst (scaled for high altitudes).
+        val telemetryNow = sensorEngine.telemetry.value
+        val liveRollDeg = telemetryNow.opticalRollDeg
+        val liveAltDeg = telemetryNow.fusedAltitudeDeg
+        val effRollTol = LifeboatAccuracyMath.effectiveRollToleranceDeg(liveAltDeg, config.rollToleranceDeg)
+        if (!LifeboatAccuracyMath.isRollAligned(liveRollDeg, step, config.rollToleranceDeg, liveAltDeg)) {
             val err = LifeboatAccuracyMath.rollErrorFromTargetDeg(liveRollDeg, step.targetRollDeg)
             val msg = String.format(
                 Locale.US,
@@ -1432,7 +1496,7 @@ class SextantViewModel(
                 step.promptLabel,
                 liveRollDeg,
                 step.targetRollDeg,
-                config.rollToleranceDeg
+                effRollTol
             )
             _abaState.value = effectiveAba.copy(lastRejectionMessage = msg)
             _statusBanner.value = msg + String.format(Locale.US, " (off by %+.0f°)", err)
@@ -2229,6 +2293,99 @@ class SextantViewModel(
                 "$verb $displayName • Ho ${AlmanacEngine.formatDegMin(correction.observedAltDeg)}"
             } else {
                 "Could not reassign body: ${res.exceptionOrNull()?.localizedMessage}"
+            }
+        }
+    }
+
+    /**
+     * Identifies or updates a sight with a user-entered object outside the 64-body CN catalog,
+     * reducing Ho, Zn, and clearing NEEDS ID using the supplied GHA and Dec at the sight's UTC.
+     */
+    fun reassignSightCustomBody(
+        sight: SightRecord,
+        entry: ManualSightEntry,
+        limb: ObservedLimb = ObservedLimb.CENTER
+    ) {
+        if (sight.id.isBlank()) return
+        viewModelScope.launch {
+            val prefs = settings.value
+            val wasUnidentified = sight.bodyId.equals(UNIDENTIFIED_BODY_ID, ignoreCase = true)
+            val standard = AlmanacStandard.fromCode(sight.almanacStandard)
+            val refLat = if (sight.phoneLocationAvailable) sight.phoneLat else prefs.drLatDeg
+            val refLon = if (sight.phoneLocationAvailable) sight.phoneLon else prefs.drLonDeg
+            val (_, _, calcZnDeg) = CelestialFixSolver.computeHcAndZn(
+                latDeg = refLat,
+                lonDeg = refLon,
+                ghaDeg = entry.ghaDeg,
+                decDeg = entry.decDeg
+            )
+            val customBody = CelestialBody(
+                id = "CUSTOM",
+                englishName = entry.bodyName,
+                frenchName = entry.bodyName,
+                category = BodyCategory.NAVIGATIONAL_STAR,
+                hasDiskLimb = false,
+                magnitude = 0.0
+            )
+            val customEphemeris = EphemerisData(
+                body = customBody,
+                epochMs = sight.observedAtEpochMs,
+                standard = standard,
+                julianDate = AlmanacEngine.julianDate(sight.observedAtEpochMs),
+                ghaAriesDeg = 0.0,
+                ghaDeg = entry.ghaDeg,
+                decDeg = entry.decDeg,
+                shaDeg = null,
+                semiDiameterArcMin = 0.0,
+                horizontalParallaxArcMin = 0.0,
+                vCorrectionArcMinPerHr = 0.0,
+                dCorrectionArcMinPerHr = 0.0,
+                equationOfTimeMin = null
+            )
+            val ieArcMin = if (wasUnidentified && sight.captureMode != "ABA") {
+                prefs.effectiveIndexErrorArcMin(calcZnDeg)
+            } else {
+                0.0
+            }
+            val correction = AlmanacEngine.correctAltitude(
+                sextantAltDeg = sight.sextantAltDeg,
+                limb = ObservedLimb.CENTER,
+                ephemeris = customEphemeris,
+                standard = standard,
+                indexErrorArcMin = ieArcMin,
+                heightOfEyeMeters = 0.0,
+                artificialHorizon = true,
+                temperatureCelsius = prefs.temperatureCelsius,
+                pressureHpa = prefs.pressureHpa,
+                observerLatDeg = refLat,
+                observerElevationMeters = prefs.observerElevationMeters
+            )
+            val cleanedNotes = if (wasUnidentified) {
+                sight.notes.removePrefix("NEEDS ID • ").removePrefix("NEEDS ID").trim()
+            } else {
+                null
+            }
+            val res = sightRepository.reassignSightBody(
+                sightId = sight.id,
+                bodyId = "CUSTOM",
+                bodyName = entry.bodyName,
+                limb = limb.code,
+                observedAltDeg = correction.observedAltDeg,
+                ghaDeg = entry.ghaDeg,
+                decDeg = entry.decDeg,
+                azimuthDeg = calcZnDeg,
+                includedInFix = if (wasUnidentified) true else null,
+                notes = cleanedNotes
+            )
+            if (_pendingIdentifySight.value?.id == sight.id) {
+                _pendingIdentifySight.value = null
+            }
+            _statusBanner.value = if (res.isSuccess) {
+                "Saved ${entry.bodyName} • Ho ${AlmanacEngine.formatDegMin(correction.observedAltDeg)} • Zn ${
+                    String.format(java.util.Locale.US, "%05.1f°", calcZnDeg)
+                }"
+            } else {
+                "Could not save custom object: ${res.exceptionOrNull()?.localizedMessage}"
             }
         }
     }

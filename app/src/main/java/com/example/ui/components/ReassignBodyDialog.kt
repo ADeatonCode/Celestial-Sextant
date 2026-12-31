@@ -25,6 +25,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -36,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.almanac.AlmanacEngine
@@ -50,19 +52,85 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.sin
 
 // One star or planet option with how close it was to where the camera pointed.
-private data class ReassignBodyCandidate(
+internal data class ReassignBodyCandidate(
     val body: CelestialBody,
     val hcDeg: Double,
     val znDeg: Double,
     val angularSepDeg: Double,
     val deltaAltDeg: Double
+) {
+    val isAboveHorizon: Boolean get() = hcDeg >= -1.0
+}
+
+/**
+ * Validated manual entry for a custom object outside the 64-body CN catalog.
+ */
+data class ManualSightEntry(
+    val bodyName: String,
+    val ghaDeg: Double,
+    val decDeg: Double
 )
 
-// Popup that lets you switch a saved sight to a different star or planet.
-// It sorts the whole sky list so the closest match at that exact time appears at the top!
+/**
+ * Sorts above-horizon candidates ahead of below-horizon ones so a below-horizon body
+ * can never steal the "Closest" badge from a genuinely visible star or planet.
+ */
+internal fun sortReassignCandidates(candidates: List<ReassignBodyCandidate>): List<ReassignBodyCandidate> =
+    candidates.sortedWith(
+        compareBy<ReassignBodyCandidate>(
+            { if (it.isAboveHorizon) 0 else 1 },
+            { it.angularSepDeg }
+        )
+    )
+
+/**
+ * Parses and validates manual Name + GHA (° / ′) + Dec (N/S ° / ′) inputs.
+ * Returns either a valid [ManualSightEntry] or an error message string.
+ */
+internal fun parseManualSightEntry(
+    name: String,
+    ghaDegText: String,
+    ghaMinText: String,
+    decDegText: String,
+    decMinText: String,
+    decIsSouth: Boolean
+): Pair<ManualSightEntry?, String?> {
+    val trimmedName = name.trim().take(60)
+    if (trimmedName.isEmpty()) return null to "Enter an object name (e.g. Mercury)."
+
+    val ghaDeg = ghaDegText.trim().toIntOrNull()
+        ?: return null to "Enter whole GHA degrees (0–359)."
+    if (ghaDeg !in 0..359) return null to "GHA degrees must be 0–359."
+
+    val ghaMin = ghaMinText.trim().ifEmpty { "0" }.toDoubleOrNull()
+        ?: return null to "Enter valid GHA minutes (0–59.9)."
+    if (ghaMin < 0.0 || ghaMin >= 60.0) return null to "GHA minutes must be 0–59.9."
+
+    val decAbsDeg = decDegText.trim().toIntOrNull()
+        ?: return null to "Enter whole Dec degrees (0–90)."
+    if (decAbsDeg !in 0..90) return null to "Dec degrees must be 0–90."
+
+    val decMin = decMinText.trim().ifEmpty { "0" }.toDoubleOrNull()
+        ?: return null to "Enter valid Dec minutes (0–59.9)."
+    if (decMin < 0.0 || decMin >= 60.0) return null to "Dec minutes must be 0–59.9."
+    if (decAbsDeg == 90 && decMin > 0.0) return null to "Dec cannot exceed 90°."
+
+    val totalGha = AlmanacEngine.normalizeDegrees(ghaDeg + ghaMin / 60.0)
+    val absDec = (decAbsDeg + decMin / 60.0).coerceIn(0.0, 90.0)
+    val signedDec = if (decIsSouth) -absDec else absDec
+    return ManualSightEntry(
+        bodyName = trimmedName,
+        ghaDeg = totalGha,
+        decDeg = signedDec
+    ) to null
+}
+
+// Popup that lets you switch a saved sight to a different star/planet OR enter custom GHA/Dec manually.
+// Above-horizon bodies are always ranked ahead of below-horizon bodies at that exact sight UTC.
 @Composable
 fun ReassignBodyDialog(
     sight: SightRecord,
@@ -70,6 +138,7 @@ fun ReassignBodyDialog(
     assumedLonDeg: Double,
     onDismiss: () -> Unit,
     onConfirm: (CelestialBody, ObservedLimb) -> Unit,
+    onConfirmManual: ((ManualSightEntry, ObservedLimb) -> Unit)? = null,
     titleText: String = "Change Sight Body",
     confirmButtonText: String = "Reassign & Re-Reduce",
     dismissButtonText: String = "Cancel"
@@ -81,7 +150,7 @@ fun ReassignBodyDialog(
     val refLon = if (sight.phoneLocationAvailable) sight.phoneLon else assumedLonDeg
 
     // Check where every star/planet in the catalog was at the sight's exact UTC time,
-    // and sort from closest to farthest from where you pointed.
+    // sorting visible (above-horizon) bodies first from closest to farthest.
     val rankedCandidates = remember(
         sight.id,
         sight.observedAtEpochMs,
@@ -92,7 +161,7 @@ fun ReassignBodyDialog(
         standard
     ) {
         val alt1 = sight.sextantAltDeg * PI / 180.0
-        AlmanacEngine.catalog.map { body ->
+        val raw = AlmanacEngine.catalog.map { body ->
             val ephem = AlmanacEngine.computeEphemeris(body, sight.observedAtEpochMs, standard)
             val (_, hcDeg, znDeg) = CelestialFixSolver.computeHcAndZn(
                 latDeg = refLat,
@@ -113,15 +182,21 @@ fun ReassignBodyDialog(
                 angularSepDeg = sepDeg,
                 deltaAltDeg = abs(apparentAltDeg - sight.sextantAltDeg)
             )
-        }.sortedBy { it.angularSepDeg }
+        }
+        sortReassignCandidates(raw)
     }
 
-    val bestCandidateId = rankedCandidates.firstOrNull()?.body?.id
+    val bestCandidateId = rankedCandidates.firstOrNull { it.isAboveHorizon }?.body?.id
     val isUnidentified = sight.bodyId.equals("UNIDENTIFIED", ignoreCase = true)
+    var useManualEntry by remember(sight.id) {
+        mutableStateOf(onConfirmManual != null && sight.bodyId.equals("CUSTOM", ignoreCase = true))
+    }
     var selectedBody by remember(sight.id) {
         mutableStateOf(
             if (isUnidentified) {
-                rankedCandidates.firstOrNull()?.body ?: AlmanacEngine.catalog.first()
+                rankedCandidates.firstOrNull { it.isAboveHorizon }?.body
+                    ?: rankedCandidates.firstOrNull()?.body
+                    ?: AlmanacEngine.catalog.first()
             } else {
                 AlmanacEngine.bodyById(sight.bodyId)
             }
@@ -131,6 +206,58 @@ fun ReassignBodyDialog(
         mutableStateOf(ObservedLimb.fromCode(sight.limb))
     }
     var searchQuery by remember(sight.id) { mutableStateOf("") }
+
+    // Manual GHA/Dec entry state (pre-filled when editing an already-identified/custom sight).
+    val initGhaDeg = floor(AlmanacEngine.normalizeDegrees(sight.ghaDeg)).toInt()
+    val initGhaMin = (AlmanacEngine.normalizeDegrees(sight.ghaDeg) - initGhaDeg) * 60.0
+    val initDecIsSouth = sight.decDeg < 0.0
+    val initDecAbs = abs(sight.decDeg)
+    val initDecDeg = floor(initDecAbs).toInt()
+    val initDecMin = (initDecAbs - initDecDeg) * 60.0
+    var manualName by remember(sight.id) {
+        mutableStateOf(if (isUnidentified) "" else sight.bodyName)
+    }
+    var manualGhaDeg by remember(sight.id) {
+        mutableStateOf(if (isUnidentified) "" else initGhaDeg.toString())
+    }
+    var manualGhaMin by remember(sight.id) {
+        mutableStateOf(if (isUnidentified) "" else String.format(Locale.US, "%.1f", initGhaMin))
+    }
+    var manualDecDeg by remember(sight.id) {
+        mutableStateOf(if (isUnidentified) "" else initDecDeg.toString())
+    }
+    var manualDecMin by remember(sight.id) {
+        mutableStateOf(if (isUnidentified) "" else String.format(Locale.US, "%.1f", initDecMin))
+    }
+    var manualDecIsSouth by remember(sight.id) {
+        mutableStateOf(if (isUnidentified) false else initDecIsSouth)
+    }
+
+    val (parsedManual, manualError) = remember(
+        manualName, manualGhaDeg, manualGhaMin, manualDecDeg, manualDecMin, manualDecIsSouth
+    ) {
+        parseManualSightEntry(
+            name = manualName,
+            ghaDegText = manualGhaDeg,
+            ghaMinText = manualGhaMin,
+            decDegText = manualDecDeg,
+            decMinText = manualDecMin,
+            decIsSouth = manualDecIsSouth
+        )
+    }
+
+    val manualPreview = remember(parsedManual, refLat, refLon, sight.observedAltDeg) {
+        parsedManual?.let { entry ->
+            val (_, hcDeg, znDeg) = CelestialFixSolver.computeHcAndZn(
+                latDeg = refLat,
+                lonDeg = refLon,
+                ghaDeg = entry.ghaDeg,
+                decDeg = entry.decDeg
+            )
+            val interceptNm = (sight.observedAltDeg - hcDeg) * 60.0
+            Triple(hcDeg, znDeg, interceptNm)
+        }
+    }
 
     // Filter the sorted list as the user types a name, nickname, or star number.
     val filteredCandidates = remember(rankedCandidates, searchQuery) {
@@ -160,97 +287,225 @@ fun ReassignBodyDialog(
                 Text(
                     text = "Recorded Ha ${AlmanacEngine.formatDegMin(sight.sextantAltDeg)} • Zn ${
                         String.format(Locale.US, "%05.1f°", sight.azimuthDeg)
-                    } • Ranked by sky match at sight UTC",
+                    } • At sight UTC",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search Jupiter, Sirius, #25...") },
-                    singleLine = true,
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Outlined.Search,
-                            contentDescription = "Search celestial bodies",
-                            modifier = Modifier.size(18.dp)
-                        )
-                    },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(
-                                onClick = { searchQuery = "" },
-                                modifier = Modifier.testTag("clear_reassign_search_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Clear,
-                                    contentDescription = "Clear search",
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("reassign_body_search_input")
-                )
-
-                if (selectedBody.hasDiskLimb) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (onConfirmManual != null) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(
-                            text = "Limb:",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        FilterChip(
+                            selected = !useManualEntry,
+                            onClick = { useManualEntry = false },
+                            label = { Text("Search CN (${AlmanacEngine.catalog.size})") },
+                            modifier = Modifier.testTag("reassign_mode_catalog")
                         )
-                        ObservedLimb.entries.forEach { limb ->
-                            FilterChip(
-                                selected = selectedLimb == limb,
-                                onClick = { selectedLimb = limb },
-                                label = { Text(limb.label(standard)) },
-                                modifier = Modifier.testTag("reassign_limb_${limb.code}")
-                            )
-                        }
+                        FilterChip(
+                            selected = useManualEntry,
+                            onClick = { useManualEntry = true },
+                            label = { Text("Manual Entry") },
+                            modifier = Modifier.testTag("reassign_mode_manual")
+                        )
                     }
                 }
 
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(270.dp)
-                        .testTag("reassign_body_list"),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    itemsIndexed(
-                        items = filteredCandidates,
-                        key = { _, item -> item.body.id }
-                    ) { _, candidate ->
-                        val isSelected = selectedBody.id == candidate.body.id
-                        val isCurrent = sight.bodyId.equals(candidate.body.id, ignoreCase = true)
-                        val isBestMatch = candidate.body.id == bestCandidateId
-
+                if (useManualEntry && onConfirmManual != null) {
+                    Text(
+                        text = "Enter Almanac GHA & Dec for objects outside the 64 CN bodies (e.g. Mercury or a comet).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = manualName,
+                        onValueChange = { manualName = it },
+                        label = { Text("Object name") },
+                        placeholder = { Text("Mercury, Comet, Star...") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("manual_entry_name_input")
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = manualGhaDeg,
+                            onValueChange = { manualGhaDeg = it.filter { ch -> ch.isDigit() } },
+                            label = { Text("GHA °") },
+                            placeholder = { Text("0–359") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("manual_entry_gha_deg")
+                        )
+                        OutlinedTextField(
+                            value = manualGhaMin,
+                            onValueChange = { manualGhaMin = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                            label = { Text("GHA ′") },
+                            placeholder = { Text("0.0") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("manual_entry_gha_min")
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = !manualDecIsSouth,
+                            onClick = { manualDecIsSouth = false },
+                            label = { Text("N") },
+                            modifier = Modifier.testTag("manual_entry_dec_n")
+                        )
+                        FilterChip(
+                            selected = manualDecIsSouth,
+                            onClick = { manualDecIsSouth = true },
+                            label = { Text("S") },
+                            modifier = Modifier.testTag("manual_entry_dec_s")
+                        )
+                        OutlinedTextField(
+                            value = manualDecDeg,
+                            onValueChange = { manualDecDeg = it.filter { ch -> ch.isDigit() } },
+                            label = { Text("Dec °") },
+                            placeholder = { Text("0–90") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("manual_entry_dec_deg")
+                        )
+                        OutlinedTextField(
+                            value = manualDecMin,
+                            onValueChange = { manualDecMin = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                            label = { Text("Dec ′") },
+                            placeholder = { Text("0.0") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("manual_entry_dec_min")
+                        )
+                    }
+                    if (manualError != null && (manualName.isNotEmpty() || manualGhaDeg.isNotEmpty() || manualDecDeg.isNotEmpty())) {
+                        Text(
+                            text = manualError,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    } else if (manualPreview != null) {
+                        val (hc, zn, interceptNm) = manualPreview
                         Surface(
                             shape = RoundedCornerShape(10.dp),
-                            color = if (isSelected) {
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-                            },
-                            border = BorderStroke(
-                                width = if (isSelected) 1.5.dp else 1.dp,
-                                color = if (isSelected) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Preview: Hc ${AlmanacEngine.formatDegMin(hc)} • Zn ${
+                                    String.format(Locale.US, "%05.1f°", zn)
+                                } • Ho−Hc ${String.format(Locale.US, "%+.1f nm", interceptNm)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search Jupiter, Sirius, #25...") },
+                        singleLine = true,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.Search,
+                                contentDescription = "Search celestial bodies",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { searchQuery = "" },
+                                    modifier = Modifier.testTag("clear_reassign_search_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Clear,
+                                        contentDescription = "Clear search",
+                                        modifier = Modifier.size(18.dp)
+                                    )
                                 }
-                            ),
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("reassign_body_search_input")
+                    )
+
+                    if (selectedBody.hasDiskLimb) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Limb:",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            ObservedLimb.entries.forEach { limb ->
+                                FilterChip(
+                                    selected = selectedLimb == limb,
+                                    onClick = { selectedLimb = limb },
+                                    label = { Text(limb.label(standard)) },
+                                    modifier = Modifier.testTag("reassign_limb_${limb.code}")
+                                )
+                            }
+                        }
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(250.dp)
+                            .testTag("reassign_body_list"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        itemsIndexed(
+                            items = filteredCandidates,
+                            key = { _, item -> item.body.id }
+                        ) { _, candidate ->
+                            val isSelected = selectedBody.id == candidate.body.id
+                            val isCurrent = sight.bodyId.equals(candidate.body.id, ignoreCase = true)
+                            val isBestMatch = candidate.body.id == bestCandidateId
+
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                                },
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                                    }
+                                ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 52.dp)
@@ -369,6 +624,7 @@ fun ReassignBodyDialog(
                                 }
                             }
                         }
+                        }
                     }
                 }
             }
@@ -376,12 +632,18 @@ fun ReassignBodyDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val effectiveLimb = if (selectedBody.hasDiskLimb) selectedLimb else ObservedLimb.CENTER
-                    onConfirm(selectedBody, effectiveLimb)
+                    if (useManualEntry && onConfirmManual != null) {
+                        val entry = parsedManual ?: return@Button
+                        onConfirmManual(entry, ObservedLimb.CENTER)
+                    } else {
+                        val effectiveLimb = if (selectedBody.hasDiskLimb) selectedLimb else ObservedLimb.CENTER
+                        onConfirm(selectedBody, effectiveLimb)
+                    }
                 },
+                enabled = if (useManualEntry && onConfirmManual != null) parsedManual != null else true,
                 modifier = Modifier.testTag("confirm_reassign_body_button")
             ) {
-                Text(confirmButtonText)
+                Text(if (useManualEntry && onConfirmManual != null) "Save Manual" else confirmButtonText)
             }
         },
         dismissButton = {

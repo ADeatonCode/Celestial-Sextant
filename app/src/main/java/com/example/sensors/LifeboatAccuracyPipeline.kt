@@ -1,8 +1,12 @@
 package com.example.sensors
 
 import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.sqrt
+import kotlin.math.tan
 
 /**
  * Standard Earth gravity used for the stillness gate: | |a| - g | <= threshold.
@@ -137,7 +141,7 @@ data class StillnessGateConfig(
     val gyroThresholdRadPerSec: Double = 0.02,
     val minQuietSamples: Int = 5,
     val abaWindowSec: Int = 60,
-    val rollToleranceDeg: Double = 14.0,
+    val rollToleranceDeg: Double = LifeboatAccuracyMath.DEFAULT_ABA_ROLL_TOLERANCE_DEG,
     val burstDurationMs: Long = 1000L
 ) {
     val recommendedReadingCount: Int
@@ -256,6 +260,25 @@ data class StaticDriftTestResult(
  */
 object LifeboatAccuracyMath {
 
+    const val DEFAULT_ABA_ROLL_TOLERANCE_DEG = 20.0
+    const val MAX_ALTITUDE_ROLL_TOLERANCE_DEG = 40.0
+
+    /**
+     * Gives you a little extra sideways tilt wiggle room when aiming high up in the sky.
+     * Near the horizon it allows 20°. High up near straight overhead it grows up to 40°
+     * because the phone's tilt sensor gets jittery when looking almost straight up.
+     */
+    fun effectiveRollToleranceDeg(
+        altitudeDeg: Double,
+        baseToleranceDeg: Double = DEFAULT_ABA_ROLL_TOLERANCE_DEG
+    ): Double {
+        val clampedBase = baseToleranceDeg.coerceIn(5.0, MAX_ALTITUDE_ROLL_TOLERANCE_DEG)
+        val cosAlt = cos(altitudeDeg.coerceIn(-80.0, 80.0) * (PI / 180.0)).coerceAtLeast(0.25)
+        val baseRad = clampedBase * (PI / 180.0)
+        val scaledDeg = atan2(tan(baseRad), cosAlt) * (180.0 / PI)
+        return scaledDeg.coerceIn(clampedBase, MAX_ALTITUDE_ROLL_TOLERANCE_DEG)
+    }
+
     /**
      * Shortest signed angular gap in degrees between current [opticalRollDeg] and [targetRollDeg].
      * Handles wrap-around at ±180° cleanly (e.g. -179° is only +2° away from +179°).
@@ -266,8 +289,12 @@ object LifeboatAccuracyMath {
     fun isRollAligned(
         opticalRollDeg: Double,
         step: AbaStep,
-        toleranceDeg: Double = 14.0
-    ): Boolean = abs(rollErrorFromTargetDeg(opticalRollDeg, step.targetRollDeg)) <= toleranceDeg
+        toleranceDeg: Double = DEFAULT_ABA_ROLL_TOLERANCE_DEG,
+        altitudeDeg: Double = 0.0
+    ): Boolean {
+        val effTolerance = effectiveRollToleranceDeg(altitudeDeg, toleranceDeg)
+        return abs(rollErrorFromTargetDeg(opticalRollDeg, step.targetRollDeg)) <= effTolerance
+    }
 
     /**
      * Applies the stillness gate to [samples], rejecting any sample where accel deviates from

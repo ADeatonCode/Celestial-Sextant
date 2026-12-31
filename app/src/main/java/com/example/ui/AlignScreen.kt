@@ -627,7 +627,8 @@ fun AlignScreen(
                             manualBodyId = body.id
                         },
                         autoChipTestTag = "align_body_nearest",
-                        bodyChipTestTagPrefix = "align_body_"
+                        bodyChipTestTagPrefix = "align_body_",
+                        skyOverlayBodies = liveState.skyOverlayBodies
                     )
 
                     // Limb pills for Sun / Moon

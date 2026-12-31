@@ -82,6 +82,7 @@ import com.example.ui.components.FarleyWorksheetCard
 import com.example.ui.components.FixSessionDialog
 import com.example.ui.components.ManualAlmanacWorksheetDialog
 import com.example.ui.components.PlottingSheetCanvas
+import com.example.ui.components.ManualSightEntry
 import com.example.ui.components.ReassignBodyDialog
 import com.example.ui.theme.lopColorForIndex
 import java.text.SimpleDateFormat
@@ -112,6 +113,7 @@ fun FixAndLogScreen(
     onAssignSightToFix: (String, String) -> Unit,
     onUpdateSightNotes: (String, String) -> Unit,
     onReassignSightBody: (SightRecord, CelestialBody, ObservedLimb) -> Unit,
+    onReassignSightCustomBody: (SightRecord, ManualSightEntry, ObservedLimb) -> Unit = { _, _, _ -> },
     onUpdateSightManualAlmanac: (SightRecord, ManualAlmanacInputs, ManualAlmanacResult) -> Unit,
     onDeleteSight: (String) -> Unit,
     onLogManualSight: (CelestialBody, ObservedLimb, Double, Double, String, Double) -> Unit
@@ -709,6 +711,10 @@ fun FixAndLogScreen(
             onDismiss = { reassigningSight = null },
             onConfirm = { newBody, newLimb ->
                 onReassignSightBody(currentReassign, newBody, newLimb)
+                reassigningSight = null
+            },
+            onConfirmManual = { entry, limb ->
+                onReassignSightCustomBody(currentReassign, entry, limb)
                 reassigningSight = null
             }
         )

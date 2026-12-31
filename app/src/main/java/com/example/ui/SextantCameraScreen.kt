@@ -120,6 +120,7 @@ import com.example.sensors.OpticalFrameExtractor
 import com.example.sensors.OpticalLockState
 import com.example.sensors.OpticalOffsetMath
 import com.example.sensors.STANDARD_GRAVITY_MPS2
+import com.example.sensors.SeaStateProfile
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -129,6 +130,7 @@ import com.example.data.SightRecord
 import com.example.ui.components.AsyncDrawableImage
 import com.example.ui.components.BodyQuickPicker
 import com.example.ui.components.DampingWaveformCanvas
+import com.example.ui.components.ManualSightEntry
 import com.example.ui.components.ReassignBodyDialog
 import com.example.ui.components.SextantReticleCanvas
 import java.text.SimpleDateFormat
@@ -159,6 +161,8 @@ fun SextantCameraScreen(
     onShootSight: (Float, String?, Double?) -> Unit,
     onToggleAutoClosest: () -> Unit,
     onResetAzimuthBias: () -> Unit = {},
+    onSnapArToTarget: () -> Unit = {},
+    onApplySeaStateProfile: (SeaStateProfile) -> Unit = {},
     onOpenAlignTab: () -> Unit = {},
     onCameraVerticalFovChanged: (Double) -> Unit,
     onOpticalLockFrame: (OpticalLockState) -> Unit,
@@ -166,6 +170,7 @@ fun SextantCameraScreen(
     onResetAbaSequence: () -> Unit = {},
     onDismissRollPrompt: (Boolean) -> Unit = {},
     onIdentifySightBody: (SightRecord, CelestialBody, ObservedLimb) -> Unit = { _, _, _ -> },
+    onIdentifySightManual: (SightRecord, ManualSightEntry, ObservedLimb) -> Unit = { _, _, _ -> },
     onDismissIdentifySight: () -> Unit = {},
     onSamplePoseAtTimestampNs: (Long) -> BackCameraPose? = { null },
     onPermissionsUpdated: () -> Unit,
@@ -185,6 +190,7 @@ fun SextantCameraScreen(
     var exposureCompIndex by remember { mutableIntStateOf(0) }
     var showSkyOverlay by remember { mutableStateOf(true) }
     var showCompassTipDialog by remember { mutableStateOf(false) }
+    var showStarMap by remember { mutableStateOf(false) }
     var viewportWidthPx by remember { mutableIntStateOf(0) }
     var viewportHeightPx by remember { mutableIntStateOf(0) }
     var showUnidentifiedFlash by remember { mutableStateOf(false) }
@@ -339,16 +345,19 @@ fun SextantCameraScreen(
             val abaStep = liveState.abaState.nextStep
             val abaRollAligned = LifeboatAccuracyMath.isRollAligned(
                 opticalRollDeg = liveState.sensor.opticalRollDeg,
-                step = abaStep
+                step = abaStep,
+                altitudeDeg = liveState.sensor.fusedAltitudeDeg
             )
-            // Automatically dismiss the flip/right-phone notice once the phone reaches the target orientation.
+            // Automatically dismiss the flip/right-phone banner briefly after target roll is reached.
             val pendingRollPrompt = liveState.abaState.pendingRollPrompt
             val promptRollAligned = pendingRollPrompt != null && LifeboatAccuracyMath.isRollAligned(
                 opticalRollDeg = liveState.sensor.opticalRollDeg,
-                step = pendingRollPrompt
+                step = pendingRollPrompt,
+                altitudeDeg = liveState.sensor.fusedAltitudeDeg
             )
             LaunchedEffect(pendingRollPrompt, promptRollAligned) {
                 if (pendingRollPrompt != null && promptRollAligned) {
+                    delay(450L)
                     onDismissRollPrompt(true)
                 }
             }
@@ -1068,7 +1077,9 @@ fun SextantCameraScreen(
                     onToggleAutoChip = onToggleAutoClosest,
                     onSelectBody = onSelectBody,
                     autoChipTestTag = "body_chip_closest",
-                    bodyChipTestTagPrefix = "body_chip_"
+                    bodyChipTestTagPrefix = "body_chip_",
+                    skyOverlayBodies = liveState.skyOverlayBodies,
+                    onOpenStarMap = { showStarMap = true }
                 )
 
                 // Target Almanac Preview + Limb (LL / UL / CTR for Sun & Moon)
@@ -1086,7 +1097,7 @@ fun SextantCameraScreen(
                         if (liveState.autoSelectClosest) {
                             if (closestInCircle != null) {
                                 Text(
-                                    text = "AUTO CLOSEST • ${closestInCircle.displayName} (${String.format(Locale.US, "%.1f°", closestInCircle.angularDistanceDeg)})",
+                                    text = "Closest • ${closestInCircle.displayName} (${String.format(Locale.US, "%.1f°", closestInCircle.angularDistanceDeg)})",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1098,24 +1109,51 @@ fun SextantCameraScreen(
                             } else {
                                 Text(
                                     text = if (nearestOverall != null) {
-                                        "NOT IN CLOSEST LIST • Must manually identify (nearest: ${nearestOverall.displayName}, ${String.format(Locale.US, "%.1f°", nearestOverall.angularDistanceDeg)})"
+                                        "Outside ring • nearest: ${nearestOverall.displayName} (${String.format(Locale.US, "%.1f°", nearestOverall.angularDistanceDeg)})"
                                     } else {
-                                        "NOT IN CLOSEST LIST • Must manually identify"
+                                        "Outside ring • tap Search or Shoot to ID"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.error
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                                Text(
-                                    text = "Shoot still works — you'll pick the object right after the sight.",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .clickable {
-                                            if (nearestOverall != null) onOpenAlignTab()
-                                        }
-                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (nearestOverall != null) {
+                                        Text(
+                                            text = "Use ${nearestOverall.displayName}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .clickable {
+                                                    onSelectBody(AlmanacEngine.bodyById(nearestOverall.id))
+                                                }
+                                                .testTag("use_nearest_body_action")
+                                        )
+                                        Text(
+                                            text = "Fix AR",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .clickable { onOpenAlignTab() }
+                                                .testTag("fix_ar_from_hud_action")
+                                        )
+                                    }
+                                    Text(
+                                        text = "or Shoot to ID",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         } else {
                             val std = liveState.settings.almanacStandard
@@ -1124,11 +1162,26 @@ fun SextantCameraScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Text(
-                                text = "Aim Hc ${AlmanacEngine.formatDegMin(liveState.predictedHcDeg)} • Zn ${String.format(Locale.US, "%05.1f°", liveState.predictedZnDeg)}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.secondary
-                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Aim Hc ${AlmanacEngine.formatDegMin(liveState.predictedHcDeg)} • Zn ${String.format(Locale.US, "%05.1f°", liveState.predictedZnDeg)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                                Text(
+                                    text = "Snap AR",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clickable { onSnapArToTarget() }
+                                        .testTag("snap_ar_target_action")
+                                )
+                            }
                         }
                     }
 
@@ -1252,7 +1305,11 @@ fun SextantCameraScreen(
                     } else {
                         "${step.promptLabel} ($stepNum/$activePts)"
                     }
-                    val rollOk = LifeboatAccuracyMath.isRollAligned(liveState.sensor.opticalRollDeg, step)
+                    val rollOk = LifeboatAccuracyMath.isRollAligned(
+                        opticalRollDeg = liveState.sensor.opticalRollDeg,
+                        step = step,
+                        altitudeDeg = liveState.sensor.fusedAltitudeDeg
+                    )
                     val windowRemSec = if (abaState.inProgress && abaState.startedAtEpochMs > 0L) {
                         (liveState.settings.abaWindowSec - ((liveState.utcEpochMs - abaState.startedAtEpochMs) / 1000L).toInt()).coerceAtLeast(0)
                     } else null
@@ -1318,13 +1375,26 @@ fun SextantCameraScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            if (abaState.inProgress) {
-                                TextButton(
-                                    onClick = onResetAbaSequence,
-                                    enabled = !liveState.burstCapture.capturing,
-                                    modifier = Modifier.testTag("aba_reset_button")
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (abaState.lastRejectionMessage != null &&
+                                    liveState.settings.seaStateProfile == SeaStateProfile.CALM_ASHORE
                                 ) {
-                                    Text("Reset", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                    TextButton(
+                                        onClick = { onApplySeaStateProfile(SeaStateProfile.MODERATE_SWELL) },
+                                        enabled = !liveState.burstCapture.capturing,
+                                        modifier = Modifier.testTag("aba_use_swell_button")
+                                    ) {
+                                        Text("Use Swell", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                if (abaState.inProgress) {
+                                    TextButton(
+                                        onClick = onResetAbaSequence,
+                                        enabled = !liveState.burstCapture.capturing,
+                                        modifier = Modifier.testTag("aba_reset_button")
+                                    ) {
+                                        Text("Reset", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                    }
                                 }
                             }
                         }
@@ -1421,7 +1491,7 @@ fun SextantCameraScreen(
                             val targetName = if (abaEnabled && abaState.inProgress && !abaState.lockedBodyName.isNullOrBlank()) {
                                 abaState.lockedBodyName
                             } else if (liveState.autoSelectClosest) {
-                                closestInCircle?.displayName ?: "Manual ID"
+                                closestInCircle?.displayName ?: "ID after"
                             } else {
                                 liveState.selectedBody.displayName(liveState.settings.almanacStandard)
                             }
@@ -1454,6 +1524,9 @@ fun SextantCameraScreen(
             onResetAzimuthBias = {
                 onResetAzimuthBias()
             },
+            onSnapArToTarget = {
+                onSnapArToTarget()
+            },
             onOpenTargetAlign = {
                 showCompassTipDialog = false
                 onOpenAlignTab()
@@ -1466,6 +1539,7 @@ fun SextantCameraScreen(
         AbaRollFlipPromptDialog(
             targetStep = activeRollPrompt,
             liveRollDeg = liveState.sensor.opticalRollDeg,
+            liveAltitudeDeg = liveState.sensor.fusedAltitudeDeg,
             activeFixName = activeFixName,
             targetPoints = liveState.abaState.targetPoints,
             isUiInverted = isUiInverted,
@@ -1487,7 +1561,22 @@ fun SextantCameraScreen(
             onDismiss = onDismissIdentifySight,
             onConfirm = { newBody, newLimb ->
                 onIdentifySightBody(pendingIdentify, newBody, newLimb)
+            },
+            onConfirmManual = { entry, limb ->
+                onIdentifySightManual(pendingIdentify, entry, limb)
             }
+        )
+    }
+
+    if (showStarMap) {
+        StarMapScreen(
+            liveState = liveState,
+            onLockBodyForSight = { body ->
+                onSelectBody(body)
+                showStarMap = false
+            },
+            onBack = { showStarMap = false },
+            modifier = Modifier.fillMaxSize()
         )
     }
     } // end root Box

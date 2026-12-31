@@ -36,133 +36,132 @@ import com.example.sensors.LifeboatAccuracyMath
 import java.util.Locale
 import kotlin.math.abs
 
-// In-tree overlay notice shown after Shot A / Shot B so it stays upright when the phone flips 180°.
-// Closes automatically once the target roll angle is detected, or anytime the user taps Close.
+// Small floating bar after Shot A or Shot B that tells you which way to turn the phone.
+// It never dims the screen, so you can always see your star and tap Shoot.
 @Composable
 internal fun AbaRollFlipPromptDialog(
     targetStep: AbaStep,
     liveRollDeg: Double,
+    liveAltitudeDeg: Double,
     activeFixName: String,
     targetPoints: Int,
     isUiInverted: Boolean = false,
     onClose: () -> Unit
 ) {
     val isFlipTo180 = targetStep == AbaStep.SHOT_B
-    val title = if (isFlipTo180) "Flip Phone 180° for Shot B" else "Right Phone Upright for Shot A'"
-    val body = if (isFlipTo180) {
-        if (targetPoints == 2) {
-            "Rotate your phone upside-down (180° around the camera lens) to take Shot B and log the 2-point average to $activeFixName. This notice closes automatically when 180° is detected."
-        } else {
-            "Rotate your phone upside-down (180° around the camera lens) to take Shot B. This notice closes automatically when 180° is detected."
-        }
-    } else {
-        "Rotate your phone back upright (0° around the camera lens) to take Shot A' and log the A–B–A average to $activeFixName. This notice closes automatically when upright is detected."
-    }
+    val effTolerance = LifeboatAccuracyMath.effectiveRollToleranceDeg(liveAltitudeDeg)
     val errDeg = LifeboatAccuracyMath.rollErrorFromTargetDeg(liveRollDeg, targetStep.targetRollDeg)
+    val aligned = abs(errDeg) <= effTolerance
+    val title = when {
+        aligned && isFlipTo180 -> "180° Ready — Tap Shoot B"
+        aligned -> "Upright Ready — Tap Shoot A'"
+        isFlipTo180 -> "Flip 180° for Shot B"
+        else -> "Return Upright for Shot A'"
+    }
+    val subtitle = when {
+        aligned -> "Center your target in the ring and tap Shoot."
+        isFlipTo180 && targetPoints == 2 -> "Turn phone upside-down around the lens (logs to $activeFixName)."
+        isFlipTo180 -> "Turn phone upside-down around the lens (within ±${effTolerance.toInt()}°)."
+        else -> "Turn phone back upright (0° around lens) to finish $activeFixName."
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.55f))
-            .clickable(onClick = onClose)
-            .padding(24.dp),
-        contentAlignment = Alignment.Center
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        contentAlignment = if (isUiInverted) Alignment.BottomCenter else Alignment.TopCenter
     ) {
         Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(20.dp),
+            color = if (aligned) {
+                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.96f)
+            } else {
+                MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
+            },
+            shape = RoundedCornerShape(16.dp),
             tonalElevation = 6.dp,
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(top = if (isUiInverted) 0.dp else 108.dp, bottom = if (isUiInverted) 160.dp else 0.dp)
                 .graphicsLayer {
                     rotationZ = if (isUiInverted) 180f else 0f
                 }
                 .border(
-                    width = 1.dp,
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.65f),
-                    shape = RoundedCornerShape(20.dp)
+                    width = 1.5.dp,
+                    color = if (aligned) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary.copy(alpha = 0.75f),
+                    shape = RoundedCornerShape(16.dp)
                 )
-                .clickable(enabled = false) {}
                 .testTag("aba_roll_prompt_card")
         ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+            Row(
+                modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(
                     imageVector = Icons.Outlined.ScreenRotation,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(32.dp)
+                    tint = if (aligned) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(24.dp)
                 )
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = body,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = String.format(
-                                Locale.US,
-                                "Roll: %+.0f° → %.0f°",
-                                liveRollDeg,
-                                targetStep.targetRollDeg
-                            ),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = String.format(Locale.US, "%+.0f° to go", errDeg),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    }
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = if (aligned) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (aligned) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "Roll %+.0f° → %.0f° (±%.0f°) • %+.0f° to go",
+                            liveRollDeg,
+                            targetStep.targetRollDeg,
+                            effTolerance,
+                            errDeg
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (aligned) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+                    )
                 }
-                Button(
+                TextButton(
                     onClick = onClose,
                     modifier = Modifier
-                        .fillMaxWidth()
                         .height(48.dp)
                         .testTag("aba_roll_prompt_dismiss")
                 ) {
-                    Text("Close")
+                    Text("Hide")
                 }
             }
         }
     }
 }
 
-// Friendly popup explaining how to wake up the phone compass with a figure-8 wave.
+// Helpful popup that explains why phone compasses wander, how to wave in a figure-8,
+// and gives you a one-tap button to line AR star labels up on your chosen star.
 @Composable
 internal fun CompassCalibrationDialog(
     liveState: LiveSextantUiState,
     onDismiss: () -> Unit,
     onResetAzimuthBias: () -> Unit,
+    onSnapArToTarget: () -> Unit,
     onOpenTargetAlign: () -> Unit
 ) {
     val acc = liveState.sensor.compassAccuracy
     val arBiasDeg = liveState.settings.azimuthBiasDeg
     val declinationDeg = liveState.sensor.magneticDeclinationDeg
+    val targetName = liveState.selectedBody.displayName(liveState.settings.almanacStandard)
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Compass & Sky Calibration") },
+        title = { Text("Compass & AR Alignment") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
@@ -194,6 +193,25 @@ internal fun CompassCalibrationDialog(
                         MaterialTheme.colorScheme.onSurfaceVariant
                     }
                 )
+                Text(
+                    text = "Phone compasses typically drift ±5°–15° near metal, cars, boats, or cases—wider than spacing between neighboring stars. Use a bright landmark you recognize (Moon, Sun, Jupiter, Sirius, or a constellation star from Sky Map) to line up AR.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (!liveState.autoSelectClosest) {
+                    Button(
+                        onClick = {
+                            onSnapArToTarget()
+                            onDismiss()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("compass_snap_ar_button")
+                    ) {
+                        Text("Center on $targetName → Snap AR Here")
+                    }
+                }
                 if (abs(arBiasDeg) > 0.5) {
                     TextButton(
                         onClick = onResetAzimuthBias,
@@ -203,11 +221,7 @@ internal fun CompassCalibrationDialog(
                     }
                 }
                 Text(
-                    text = "1. Step away from cars, magnetic phone mounts, or steel railings and slowly wave your phone in a figure-8 pattern three times until status reads MED or HIGH.",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                Text(
-                    text = "2. Point the crosshairs at the Moon, Sun (selecting LL or UL), or a known bright star and tap Align Target to zero out both altitude index error and remaining compass offset.",
+                    text = "Tip: Move away from magnets/steel and wave in a figure-8 until status reads MED or HIGH. For full altitude + tilt calibration, use Align on Target.",
                     style = MaterialTheme.typography.bodySmall
                 )
             }

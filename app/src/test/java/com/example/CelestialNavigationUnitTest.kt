@@ -1572,6 +1572,57 @@ class CelestialNavigationUnitTest {
     }
 
     @Test
+    fun altitudeAwareRollToleranceAllowsHighAltFlipButRejectsSideways() {
+        val tolHorizon = com.example.sensors.LifeboatAccuracyMath.effectiveRollToleranceDeg(0.0)
+        val tolMid = com.example.sensors.LifeboatAccuracyMath.effectiveRollToleranceDeg(45.0)
+        val tolHigh = com.example.sensors.LifeboatAccuracyMath.effectiveRollToleranceDeg(60.0)
+        val tolZenith = com.example.sensors.LifeboatAccuracyMath.effectiveRollToleranceDeg(78.0)
+
+        assertEquals(20.0, tolHorizon, 0.01)
+        assertTrue(tolMid > tolHorizon)
+        assertTrue(tolHigh > tolMid)
+        assertEquals(40.0, tolZenith, 0.01)
+
+        // 25° off 180° fails at horizon (base 20°), but passes at 45° / 60° where gravity foreshortens.
+        assertFalse(
+            com.example.sensors.LifeboatAccuracyMath.isRollAligned(
+                opticalRollDeg = 155.0,
+                step = com.example.sensors.AbaStep.SHOT_B,
+                altitudeDeg = 0.0
+            )
+        )
+        assertTrue(
+            com.example.sensors.LifeboatAccuracyMath.isRollAligned(
+                opticalRollDeg = 155.0,
+                step = com.example.sensors.AbaStep.SHOT_B,
+                altitudeDeg = 45.0
+            )
+        )
+        assertTrue(
+            com.example.sensors.LifeboatAccuracyMath.isRollAligned(
+                opticalRollDeg = -148.0,
+                step = com.example.sensors.AbaStep.SHOT_B,
+                altitudeDeg = 60.0
+            )
+        )
+        // Sideways (landscape ±90°) must always be rejected even near zenith.
+        assertFalse(
+            com.example.sensors.LifeboatAccuracyMath.isRollAligned(
+                opticalRollDeg = 90.0,
+                step = com.example.sensors.AbaStep.SHOT_B,
+                altitudeDeg = 78.0
+            )
+        )
+        assertFalse(
+            com.example.sensors.LifeboatAccuracyMath.isRollAligned(
+                opticalRollDeg = 0.0,
+                step = com.example.sensors.AbaStep.SHOT_B,
+                altitudeDeg = 78.0
+            )
+        )
+    }
+
+    @Test
     fun opticalRollDoesNotClampUpsideDown180Flip() {
         val g = com.example.sensors.STANDARD_GRAVITY_MPS2
         // Upright portrait: gravity along +Y

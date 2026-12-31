@@ -203,8 +203,8 @@ fun HelpScreen(onBack: (() -> Unit)? = null) {
                         )
                         StepRow(
                             step = "2",
-                            title = "Select Body & Limb",
-                            detail = "In the Sextant tab, choose any of the 64 bodies from the quick bar or Almanac tab. For the Sun or Moon, pick LL (Lower Limb), CTR (Center), or UL (Upper Limb). Stars and planets always use center."
+                            title = "Select Body & Limb (Search or Sky Map)",
+                            detail = "In the Sextant tab, pick from the bright quick bar, tap Search for all 64 CN bodies, or tap the sparkle icon to open the Sky Map with constellations—tapping any star and hitting Lock Target loads it straight onto your sight. For the Sun or Moon, pick LL, CTR, or UL."
                         )
                         StepRow(
                             step = "3",
@@ -235,8 +235,8 @@ fun HelpScreen(onBack: (() -> Unit)? = null) {
                             body = "Celestial navigation relies on exact Greenwich time (4 seconds of time = 1 nautical mile at the equator). Tap the top-left pill to switch between USNO (UTC) and IMCCE (UT) conventions."
                         )
                         GuideBullet(
-                            label = "AR / AR OFF Toggle & Clear Sighting Labels",
-                            body = "Toggle AR to project star-finder markers and name pills for all 64 Almanac bodies onto the camera feed. Labels use a translucent background, flip left near the right edge, and step cleanly outside the aiming circle when a star is centered. Tap AR OFF anytime for a bare crosshair."
+                            label = "AR / AR OFF Toggle, Compass Drift & 1-Tap Snap AR",
+                            body = "Toggle AR to project star-finder markers and name pills for all 64 Almanac bodies onto the camera feed. Because phone compasses typically drift ±5°–15° near metal, boats, or cases—wider than the gap between neighboring stars—raw AR alone cannot reliably identify a single star. To line labels up quickly, lock one bright object you recognize (Moon, Sun, Jupiter, Sirius, or a constellation star from the Sky Map), center it in the reticle, and tap Snap AR on the target readout or inside the compass dialog. Tap AR OFF anytime for a bare crosshair."
                         )
                         GuideBullet(
                             label = "Pinch & Quick Zoom (1× to Max)",
@@ -248,23 +248,23 @@ fun HelpScreen(onBack: (() -> Unit)? = null) {
                         )
                         GuideBullet(
                             label = "3-Point A–B–A (Standard) & 2-Point A–B (Alternate)",
-                            body = "A–B–A 3pt (0° → 180° → 0°) is the standard mode; tap the chip beside Shoot to switch to A–B 2pt (alternate, 0° → 180°) or Auto 3× (upright only). After Shot A finishes, an in-window prompt tells you to flip the phone 180° until you tap Close or the flip is detected; after Shot B in A–B–A mode, the same prompt asks you to right the phone upright (0°). When held upside-down, the camera view, AR star labels, controls, and prompt all flip right-side up automatically so nothing is upside-down to read. Every phase auto-averages 3 stillness-gated readings and logs directly to your selected Fix once finished."
+                            body = "A–B–A 3pt (0° → 180° → 0°) is the standard mode; tap the chip beside Shoot to switch to A–B 2pt (alternate, 0° → 180°) or Auto 3× (upright only). After Shot A finishes, a compact non-blocking banner guides you to flip the phone 180° (with a Hide button) so the star and Shoot button remain visible; it auto-dismisses briefly after the flip is detected. Roll tolerance scales automatically with star altitude (±20° at the horizon up to ±40° near zenith) while still rejecting sideways tilts. When held upside-down, the HUD, AR labels, and banner rotate right-side up automatically."
                         )
                         GuideBullet(
-                            label = "Burst Capture, Stillness Gate & Tight Inner 5% Reticle",
-                            body = "Each of the 3 automatic readings per phase captures a ~1-second burst (default 18 samples, configurable 10–30 in Calibrate) synchronized to monotonic sensor timestamps. Samples where ||a| − 9.80665| or |ω| exceed your stillness thresholds (default 0.08 m/s², 0.020 rad/s) are discarded; fewer than 5 quiet samples rejects the burst immediately and prompts a re-shoot. Center the body inside the tight inner 5% reticle circle to minimize lens radial distortion. Camera2 locks focus to infinity, disables OIS when supported (flagging OIS ON! if locked), and offers AE LCK for filtered Sun sights."
+                            label = "Burst Capture, Stillness Gate & Sea-State Presets",
+                            body = "Each reading phase runs a stillness-gated burst (default Calm / Ashore: 3 × 1 s bursts of 18 samples; Moderate Swell: 2 × 4 s; Rough / Offshore: 1 × 8 s) synchronized to monotonic sensor timestamps. Samples exceeding your accel/gyro thresholds are discarded; if handheld shake rejects a Shot B retry, tap Use Swell right on the A–B–A strip to relax the gate without losing Shot A. Center the body inside the tight inner 5% reticle circle. Camera2 locks focus to infinity, disables OIS when supported (flagging OIS ON! if locked), and offers AE / AE LCK (Auto-Exposure Lock) to freeze brightness for filtered Sun sights."
                         )
                         GuideBullet(
                             label = "Automatic 3-Reading Average (Both Modes)",
                             body = "Whether you use A–B–A 180° flip mode or Auto 3× upright mode, tapping Shoot once automatically collects 3 consecutive reticle readings (using Optical Lock frames whenever a bright object is centered, or damped sensors as a fallback), averages all 3 readings with spread and standard deviation, and saves the result—no manual 3-click sequence required."
                         )
                         GuideBullet(
-                            label = "15 Brightest Sightable Objects (Day & Night Smart Filter)",
-                            body = "Both the Sextant and Align tabs only show objects strictly above your horizon (Hc > 0°): a set Sun, an unrisen Moon, and below-horizon stars never appear. At night/twilight you get up to the 15 brightest risen objects (sorted brightest first). In low daylight (Sun 0°–12°) only the Sun, risen Moon, and dawn/dusk Venus appear; in bright daylight (Sun >12°) only the Sun and risen Moon appear. Load any fainter star anytime from the Almanac tab."
+                            label = "Brightest Quick Bar, Sky Map & All 64 CN Search",
+                            body = "The quick strip shows the brightest objects strictly above your horizon (Hc > 0°). Tap the Search icon beside Closest to browse all 64 official Nautical Almanac bodies, or tap the sparkle icon to open the interactive Sky Map with 38 constellations (pinch to zoom, toggle lines/names/↑ Look) and lock any star directly for your sight."
                         )
                         GuideBullet(
-                            label = "Shoot vs. Closest & Outside-Ring Alert",
-                            body = "Shoot logs your selected target using calculated true azimuth (Zn) — never raw magnetometer heading. Closest automatically picks whichever body sits nearest inside the aiming ring (scaled with zoom). If no body is inside the ring (for example if AR shifted), the HUD shows the nearest body and distance with a tap shortcut to fix AR in Align."
+                            label = "Shoot vs. Closest & Manual Entry",
+                            body = "Shoot logs your selected target using calculated true azimuth (Zn) — never raw magnetometer heading. Closest checks all 64 CN bodies inside the aiming ring (scaled with zoom). If no body sits inside the ring, you can tap Use <Nearest>, Fix AR, or still shoot and identify the object afterward by search or manual GHA/Dec entry."
                         )
                         GuideBullet(
                             label = "CAL Status Badge",
@@ -372,8 +372,8 @@ fun HelpScreen(onBack: (() -> Unit)? = null) {
                             body = "Includes Sun, Moon, Venus, Mars, Jupiter, Saturn, Polaris (α UMi), and every official USNO / HMNAO / IMCCE star from #1 Alpheratz to #57 Markab with Bayer designations, magnitudes, annual proper motion, and rigorous IAU precession from J2000.0."
                         )
                         GuideBullet(
-                            label = "Visible Filter & Quick Target Load",
-                            body = "Use the Visible chip to list only bodies currently above your horizon (Hc > 0°), or search by English name, French name, Bayer letters (e.g. α CMa), or official star number (#18). Tap any body card to load it directly into the Sextant viewfinder."
+                            label = "Visible Filter, Sky Map & Quick Target Load",
+                            body = "Use the Visible chip to list only bodies currently above your horizon (Hc > 0°), search by English name, French name, Bayer letters (e.g. α CMa), or official star number (#18), or switch to the Sky Map section to explore all 38 constellations visually. Tap any body card—or Lock Target on the Sky Map—to load it directly into the Sextant viewfinder."
                         )
                     }
                 }
@@ -469,8 +469,8 @@ fun HelpScreen(onBack: (() -> Unit)? = null) {
                             body = "Ashore or in a calm anchorage, use 0.3–0.8 s for quick response. On a rolling deck in swell, raise τ to 1.5–3.0 s so wave motion averages smoothly around the true altitude."
                         )
                         GuideBullet(
-                            label = "Lifeboat A–B–A Settings & Backyard Benchmark",
-                            body = "In Calibrate → Lifeboat A–B–A & Stillness Gate, toggle A–B–A mode and tune the bracket window (20–180 s), burst sample count (10–30), accel threshold (0.02–0.50 m/s²), and gyro threshold (0.005–0.250 rad/s). Tap Open Benchmark & Diagnostics to run a 60s flat-surface static drift test, a terrestrial A–B–A flip test, and inspect full SensorManager & Camera2 capability readouts (OIS, AF infinity, AE lock, intrinsics, timestamp source)."
+                            label = "Lifeboat A–B–A Settings, Sea-State Presets & Backyard Benchmark",
+                            body = "In Calibrate → Lifeboat A–B–A & Stillness Gate, toggle A–B–A mode, pick a Sea-State preset (Calm / Ashore, Moderate Swell, or Rough / Offshore), and tune the bracket window (20–180 s), burst sample count (10–30), accel threshold, and gyro threshold. Tap Open Benchmark & Diagnostics to run a 60s flat-surface static drift test, a terrestrial A–B–A flip test, and inspect full SensorManager & Camera2 capability readouts (OIS, AF infinity, AE lock, intrinsics, timestamp source)."
                         )
                         Surface(
                             color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
@@ -545,12 +545,14 @@ fun HelpScreen(onBack: (() -> Unit)? = null) {
                             "IE" to "Index Error — pitch offset removed automatically when aligning on a known body.",
                             "N / E Tilt" to "North / East horizon tilt plane (arcminutes) solved by 3-Body alignment.",
                             "AR Shift" to "Horizontal compass bias (°) applied to AR labels only; cleared via Zero AR.",
+                            "Snap AR" to "1-tap shortcut that shifts AR labels onto the currently centered target without changing altitude calibration.",
+                            "Sky Map" to "Interactive dome chart of 38 constellations and all 64 CN bodies; tap a star and press Lock Target to sight it.",
                             "Auto 3×" to "Single-click upright capture that automatically takes 3 consecutive reticle readings and saves their average.",
-                            "A–B–A 3pt" to "Standard 3-phase bracket (0° → 180° → 0°) with auto-dismissing flip/right prompts, drift check, and logging to the selected Fix.",
+                            "A–B–A 3pt" to "Standard 3-phase bracket (0° → 180° → 0°) with non-blocking flip banner, altitude-aware roll tolerance (±20°–40°), and drift check.",
                             "A–B 2pt" to "Alternate 2-phase flip bracket (0° → 180°), each auto-averaging 3 readings, logged immediately to the selected Fix.",
                             "Δflip / drift" to "Δflip = (θA − θB)/2 (sensor flip bias); drift_AA = θA' − θA (drift check across the bracket).",
                             "Δb" to "Constant residual elevation bias solved simultaneously with (ΔLat, ΔLon) from 3+ sights in ≤180 s.",
-                            "AE LCK" to "Camera2 Auto-Exposure Lock on the Sextant screen for holding steady brightness on filtered Sun sights.",
+                            "AE / AE LCK" to "Auto-Exposure Lock on the Sextant screen—freezes camera brightness and ISO for filtered Sun sights across flips.",
                             "LL / UL" to "Lower Limb / Upper Limb — bottom or top edge of Sun or Moon disk.",
                             "SD / HP" to "Semi-Diameter (body angular radius) & Horizontal Parallax.",
                             "TC / Roffset" to "True Course (°) & Running-Fix advance distance (Speed × Δt).",
