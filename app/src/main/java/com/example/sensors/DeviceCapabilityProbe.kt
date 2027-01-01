@@ -14,7 +14,8 @@ data class SensorCapabilityInfo(
     val sensorName: String = "Unavailable",
     val vendor: String = "",
     val maxRateHz: Double = 0.0,
-    val resolution: Float = 0f
+    val resolution: Float = 0f,
+    val powerMa: Float = 0f
 )
 
 data class CameraCapabilityInfo(
@@ -87,7 +88,8 @@ object DeviceCapabilityProbe {
             sensorName = sensor.name ?: label,
             vendor = sensor.vendor ?: "",
             maxRateHz = maxHz,
-            resolution = sensor.resolution
+            resolution = sensor.resolution,
+            powerMa = sensor.power
         )
     }
 

@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.IosShare
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material.icons.outlined.WifiOff
@@ -72,6 +73,7 @@ fun CalibrateScreen(
     onSyncDrFromPhoneGps: () -> Unit,
     onOpenHelp: () -> Unit,
     onOpenDebugBenchmark: () -> Unit = {},
+    onExportDiagnostics: () -> Unit = {},
     isOfflineMode: Boolean = false,
     pendingOfflineCounts: Pair<Int, Int> = 0 to 0,
     onSyncOfflineToCloud: () -> Unit = {},
@@ -687,6 +689,17 @@ fun CalibrateScreen(
                         Icon(Icons.AutoMirrored.Outlined.HelpOutline, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(stringResource(R.string.open_help_manual_button))
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onExportDiagnostics,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("calibrate_export_diagnostics_button")
+                    ) {
+                        Icon(Icons.Outlined.IosShare, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Export diagnostics")
                     }
                 }
             }

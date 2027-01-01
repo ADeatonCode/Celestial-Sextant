@@ -4,8 +4,11 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.GnssStatus
+import android.location.LocationManager
 import android.os.Looper
 import androidx.core.content.ContextCompat
+import com.example.diagnostics.DiagnosticLogger
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
@@ -23,7 +26,10 @@ data class PhoneLocationState(
     val hasAltitude: Boolean = false,
     val accuracyMeters: Float = 0f,
     val available: Boolean = false,
-    val hasPermission: Boolean = false
+    val hasPermission: Boolean = false,
+    val satelliteCount: Int = 0,
+    val gpsTimeMs: Long = 0L,
+    val clockOffsetMs: Long = 0L
 )
 
 /**
@@ -34,6 +40,7 @@ class PhoneLocationTracker(context: Context) {
 
     private val appContext = context.applicationContext
     private val fusedClient = LocationServices.getFusedLocationProviderClient(appContext)
+    private val locationManager = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
 
     private val _locationState = MutableStateFlow(
         PhoneLocationState(hasPermission = hasLocationPermission())
@@ -41,21 +48,57 @@ class PhoneLocationTracker(context: Context) {
     val locationState: StateFlow<PhoneLocationState> = _locationState.asStateFlow()
 
     private var active = false
+    @Volatile private var satellitesUsedInFix: Int = 0
+
+    private val gnssCallback = object : GnssStatus.Callback() {
+        override fun onSatelliteStatusChanged(status: GnssStatus) {
+            var used = 0
+            for (i in 0 until status.satelliteCount) {
+                if (status.usedInFix(i)) used++
+            }
+            satellitesUsedInFix = used
+            val cur = _locationState.value
+            if (cur.available) {
+                _locationState.value = cur.copy(satelliteCount = used)
+            }
+        }
+    }
 
     // Runs every time the phone hears a fresh GPS spot and saves it cleanly.
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
             val loc = result.lastLocation ?: return
-            _locationState.value = PhoneLocationState(
-                latitude = loc.latitude.coerceIn(-90.0, 90.0),
-                longitude = loc.longitude.coerceIn(-180.0, 180.0),
-                altitudeMeters = if (loc.hasAltitude()) loc.altitude.coerceIn(-500.0, 12_000.0) else 0.0,
-                hasAltitude = loc.hasAltitude(),
-                accuracyMeters = loc.accuracy,
-                available = true,
-                hasPermission = true
-            )
+            publishLocation(loc)
         }
+    }
+
+    private fun publishLocation(loc: android.location.Location) {
+        val gpsTime = loc.time
+        val clockOffset = if (gpsTime > 0L) gpsTime - System.currentTimeMillis() else 0L
+        val extrasSats = loc.extras?.getInt("satellites", 0) ?: 0
+        val sats = if (satellitesUsedInFix > 0) satellitesUsedInFix else extrasSats
+        val state = PhoneLocationState(
+            latitude = loc.latitude.coerceIn(-90.0, 90.0),
+            longitude = loc.longitude.coerceIn(-180.0, 180.0),
+            altitudeMeters = if (loc.hasAltitude()) loc.altitude.coerceIn(-500.0, 12_000.0) else 0.0,
+            hasAltitude = loc.hasAltitude(),
+            accuracyMeters = loc.accuracy,
+            available = true,
+            hasPermission = true,
+            satelliteCount = sats,
+            gpsTimeMs = gpsTime,
+            clockOffsetMs = clockOffset
+        )
+        _locationState.value = state
+        DiagnosticLogger.logGps(
+            accuracyM = state.accuracyMeters,
+            satelliteCount = state.satelliteCount,
+            gpsTimeMs = state.gpsTimeMs,
+            clockOffsetMs = state.clockOffsetMs,
+            lat = state.latitude,
+            lon = state.longitude,
+            available = true
+        )
     }
 
     // Checks if the user said "yes" to sharing location (either exact or rough).
@@ -83,15 +126,7 @@ class PhoneLocationTracker(context: Context) {
             // Grab the last remembered spot right away so the screen doesn't start blank.
             fusedClient.lastLocation.addOnSuccessListener { loc ->
                 if (loc != null) {
-                    _locationState.value = PhoneLocationState(
-                        latitude = loc.latitude.coerceIn(-90.0, 90.0),
-                        longitude = loc.longitude.coerceIn(-180.0, 180.0),
-                        altitudeMeters = if (loc.hasAltitude()) loc.altitude.coerceIn(-500.0, 12_000.0) else 0.0,
-                        hasAltitude = loc.hasAltitude(),
-                        accuracyMeters = loc.accuracy,
-                        available = true,
-                        hasPermission = true
-                    )
+                    publishLocation(loc)
                 }
             }
             // Then ask for fresh high-accuracy GPS spots every ~3 seconds.
@@ -99,6 +134,11 @@ class PhoneLocationTracker(context: Context) {
                 .setMinUpdateIntervalMillis(1500L)
                 .build()
             fusedClient.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
+            try {
+                locationManager?.registerGnssStatusCallback(gnssCallback, null)
+            } catch (_: Exception) {
+                // Satellite counts stay at 0 if GNSS status is unavailable.
+            }
         } catch (_: SecurityException) {
             active = false
             _locationState.value = _locationState.value.copy(hasPermission = false)
@@ -113,6 +153,11 @@ class PhoneLocationTracker(context: Context) {
             fusedClient.removeLocationUpdates(locationCallback)
         } catch (_: Exception) {
             // Harmless if Android already shut it down.
+        }
+        try {
+            locationManager?.unregisterGnssStatusCallback(gnssCallback)
+        } catch (_: Exception) {
+            // Harmless if already unregistered.
         }
     }
 }

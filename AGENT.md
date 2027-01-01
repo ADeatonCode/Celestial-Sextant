@@ -125,6 +125,11 @@ This file tracks architecture decisions, completed work across sessions, key inv
 - Converted `AbaRollFlipPromptDialog` in `SextantCameraScreen.kt` from a separate `AlertDialog` window into an in-window overlay scrim + card so it flips seamlessly with the rest of the display.
 - Updated `HelpScreen.kt`, `README.md`, and unit tests in `CelestialNavigationUnitTest.kt`.
 
+### 13. Always-on diagnostic logger and offline analysis
+- Added fail-silent session logging (`com.example.diagnostics`) with no settings toggle. Files live in app-specific `diagnostics/` storage (adb-reachable without root), rotate to 10 sessions / 20 MB, and write off the main thread.
+- Hooked `SextantSensorEngine`, `PhoneLocationTracker`, `CameraXPreviewLayer`, `BurstCaptureUseCase`, and `SextantViewModel` for downsampled sensor summaries, camera clock/pose misses, GPS quality, burst stillness, and per-sight corrections.
+- Single UI action: **Calibrate → Export diagnostics** via FileProvider share sheet. Offline report: `tools/diagnostics/analyze_sextant_log.py`.
+
 
 
 
