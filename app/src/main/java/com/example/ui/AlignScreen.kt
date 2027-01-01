@@ -129,10 +129,11 @@ fun AlignScreen(
     val hasSavedTilt = abs(liveState.settings.tiltNorthArcMin) > 0.05 ||
         abs(liveState.settings.tiltEastArcMin) > 0.05
 
-    var alignMode by rememberSaveable { mutableStateOf(AlignMode.THREE_BODY) }
-    var keepTilt by rememberSaveable { mutableStateOf(hasSavedTilt) }
-    // Lets you hide AR labels while centering a star on the Align tab without changing the Sextant tab.
-    var showSkyOverlay by rememberSaveable { mutableStateOf(true) }
+    val showSkyOverlay = com.example.navigation.SextantAutomation.showArLabels(
+        isSlewing = liveState.sensor.isSlewing,
+        opticalLocked = liveState.opticalLock.isLocked,
+        capturing = liveState.burstCapture.capturing
+    )
     var useNearest by remember { mutableStateOf(false) }
     var manualBodyId by rememberSaveable { mutableStateOf(liveState.selectedBody.id) }
     val manualBody = remember(manualBodyId) { AlmanacEngine.bodyById(manualBodyId) }
@@ -159,12 +160,7 @@ fun AlignScreen(
     }
     val effectiveBody = if (useNearest && nearestBody != null) nearestBody else manualBody
 
-    var diskLimb by remember {
-        mutableStateOf(
-            if (liveState.selectedBody.hasDiskLimb) liveState.selectedLimb else ObservedLimb.LOWER
-        )
-    }
-    val effectiveLimb = if (effectiveBody.hasDiskLimb) diskLimb else ObservedLimb.CENTER
+    val effectiveLimb = ObservedLimb.CENTER
 
     val permissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -323,42 +319,6 @@ fun AlignScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Toggle AR sky labels on/off so bright or faint stars are easy to center unobstructed.
-                    Surface(
-                        color = if (showSkyOverlay) {
-                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.92f)
-                        } else {
-                            MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .border(
-                                1.dp,
-                                if (showSkyOverlay) MaterialTheme.colorScheme.secondary
-                                else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
-                                RoundedCornerShape(12.dp)
-                            )
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { showSkyOverlay = !showSkyOverlay }
-                            .testTag("align_ar_sky_toggle")
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = if (showSkyOverlay) "AR" else "AR OFF",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = if (showSkyOverlay) {
-                                    MaterialTheme.colorScheme.secondary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                            )
-                        }
-                    }
                 }
             }
 
@@ -536,74 +496,10 @@ fun AlignScreen(
                         }
                     }
 
-                    // 3-Body / 2-Body / 1-Body selector
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        val modes = listOf(AlignMode.THREE_BODY, AlignMode.TWO_BODY, AlignMode.ONE_BODY)
-                        modes.forEachIndexed { idx, mode ->
-                            SegmentedButton(
-                                selected = alignMode == mode,
-                                onClick = {
-                                    if (alignMode != mode) {
-                                        alignMode = mode
-                                        onClearAlignPoints()
-                                    }
-                                },
-                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = modes.size),
-                                modifier = Modifier.testTag("align_mode_${mode.count}body")
-                            ) {
-                                val badge = if (alignMode == mode &&
-                                    liveState.threeStarAlignPoints.isNotEmpty() &&
-                                    liveState.threeStarAlignPoints.size < mode.count
-                                ) {
-                                    " (${liveState.threeStarAlignPoints.size}/${mode.count})"
-                                } else ""
-                                Text(
-                                    text = "${mode.label}$badge",
-                                    maxLines = 1,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                        }
-                    }
-
-                    // Mode-specific keep-tilt option for 1-Body and 2-Body
-                    if (alignMode != AlignMode.THREE_BODY) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            FilterChip(
-                                selected = keepTilt,
-                                onClick = { keepTilt = true },
-                                label = {
-                                    Text(
-                                        text = if (alignMode == AlignMode.ONE_BODY) "Keep Tilt (Trim IE)" else "Verify Tilt + Trim IE",
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
-                                },
-                                modifier = Modifier.testTag("align_keep_tilt_chip")
-                            )
-                            FilterChip(
-                                selected = !keepTilt,
-                                onClick = { keepTilt = false },
-                                label = {
-                                    Text(
-                                        text = if (alignMode == AlignMode.ONE_BODY) "Fresh IE (Zero Tilt)" else "Fresh 1D Chord Tilt",
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
-                                },
-                                modifier = Modifier.testTag("align_fresh_solve_chip")
-                            )
-                        }
-                    }
-
-                    // Diagnostics panel + 360° horizon spread compass for multi-body modes
-                    AlignDiagnosticsCard(
-                        alignMode = alignMode,
-                        keepTilt = keepTilt,
-                        liveState = liveState,
-                        modifier = Modifier.fillMaxWidth()
+                    Text(
+                        text = "Record 1 body to trim IE, 2 to check tilt, 3 to solve the horizon plane. Tilt is kept unless a 3-body set replaces it.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
                     // Show only the 15 brightest bodies currently above the horizon (Hc > 0°),
@@ -631,47 +527,7 @@ fun AlignScreen(
                         skyOverlayBodies = liveState.skyOverlayBodies
                     )
 
-                    // Limb pills for Sun / Moon
                     if (effectiveBody.hasDiskLimb) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            listOf(
-                                ObservedLimb.LOWER to "LL (Bottom)",
-                                ObservedLimb.UPPER to "UL (Top)",
-                                ObservedLimb.CENTER to "Center"
-                            ).forEach { (limb, caption) ->
-                                val isSel = effectiveLimb == limb
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .minimumInteractiveComponentSize()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(
-                                            if (isSel) MaterialTheme.colorScheme.primaryContainer
-                                            else MaterialTheme.colorScheme.surfaceVariant
-                                        )
-                                        .border(
-                                            1.dp,
-                                            if (isSel) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                            RoundedCornerShape(8.dp)
-                                        )
-                                        .clickable { diskLimb = limb }
-                                        .padding(horizontal = 6.dp, vertical = 6.dp)
-                                        .testTag("align_limb_${limb.code.lowercase()}")
-                                ) {
-                                    Text(
-                                        text = caption,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (isSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
                         if (effectiveBody.id == "SUN") {
                             Text(
                                 text = "Solar safety: use an ISO 12312-2 solar filter or Shade 14 welding glass on eyes & lens.",
@@ -710,7 +566,7 @@ fun AlignScreen(
 
                 // Primary Capture CTA
                 Button(
-                    onClick = { onRecordAlignPoint(effectiveBody, effectiveLimb, alignMode, keepTilt) },
+                    onClick = { onRecordAlignPoint(effectiveBody, ObservedLimb.CENTER, AlignMode.THREE_BODY, true) },
                     enabled = !liveState.burstCapture.capturing,
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
@@ -741,18 +597,10 @@ fun AlignScreen(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        val limbSuffix = if (effectiveBody.hasDiskLimb) " (${effectiveLimb.label(std)})" else ""
-                        val nextNum = if (liveState.threeStarAlignPoints.size >= alignMode.count) 1
+                        val limbSuffix = if (effectiveBody.hasDiskLimb) " (CTR)" else ""
+                        val nextNum = if (liveState.threeStarAlignPoints.size >= 3) 1
                         else liveState.threeStarAlignPoints.size + 1
-                        val btnText = when (alignMode) {
-                            AlignMode.ONE_BODY -> if (keepTilt) {
-                                "Trim IE: ${effectiveBody.displayName(std)}$limbSuffix"
-                            } else {
-                                "Align IE: ${effectiveBody.displayName(std)}$limbSuffix"
-                            }
-                            AlignMode.TWO_BODY -> "Capture $nextNum/2: ${effectiveBody.displayName(std)}$limbSuffix"
-                            AlignMode.THREE_BODY -> "Capture $nextNum/3: ${effectiveBody.displayName(std)}$limbSuffix"
-                        }
+                        val btnText = "Record $nextNum: ${effectiveBody.displayName(std)}$limbSuffix"
                         Text(
                             text = btnText,
                             maxLines = 1,

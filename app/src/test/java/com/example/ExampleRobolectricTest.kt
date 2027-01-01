@@ -26,12 +26,12 @@ class ExampleRobolectricTest {
     val composeTestRule = createComposeRule()
 
     @Test
-    fun appMetadataAndSixNavigationTabsArePresent() {
+    fun appMetadataAndFiveNavigationTabsArePresent() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         assertEquals("Celestial Sextant", context.getString(R.string.app_name))
-        assertEquals(6, SextantTab.entries.size)
+        assertEquals(5, SextantTab.entries.size)
         assertTrue(SextantTab.entries.any { it == SextantTab.ALIGN && it.label == "Align" })
-        assertTrue(SextantTab.entries.any { it == SextantTab.GUIDE && it.label == "Guide" })
+        assertTrue(SextantTab.entries.none { it.label == "Guide" })
     }
 
     @Test
@@ -43,10 +43,6 @@ class ExampleRobolectricTest {
         }
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("help_manual_screen").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("help_chip_quick_start").assertIsDisplayed().performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("help_chip_all").performClick()
-        composeTestRule.waitForIdle()
     }
 
     @Test

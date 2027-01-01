@@ -122,64 +122,25 @@ fun FarleyMotionControlCard(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                 }
-                if (phoneGpsAvailable) {
-                    TextButton(
-                        onClick = onUseGpsForAssumed,
-                        modifier = Modifier.testTag("use_gps_assumed_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.MyLocation,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("GPS → AP", style = MaterialTheme.typography.labelMedium)
+            }
+
+            Text(
+                text = if (phoneGpsAvailable) {
+                    if (runningFix) {
+                        String.format(Locale.US, "GPS motion: running %.1f kt @ %05.1f°T", speedKnots, trueCourseDeg)
+                    } else {
+                        "GPS motion: stationary"
                     }
-                }
-            }
+                } else if (localRunning) {
+                    "No GPS speed. Enter speed and course for a running fix."
+                } else {
+                    "No GPS speed. Stationary unless you enter speed and course."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
-            // Two toggle chips: standing still vs. sailing along (Running Fix).
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilterChip(
-                    selected = !localRunning,
-                    onClick = {
-                        localRunning = false
-                        val lat = latText.toDoubleOrNull()?.coerceIn(-90.0, 90.0) ?: assumedLatDeg
-                        val lon = lonText.toDoubleOrNull()?.coerceIn(-180.0, 180.0) ?: assumedLonDeg
-                        val spd = speedText.toDoubleOrNull()?.coerceIn(0.0, 60.0) ?: speedKnots
-                        val crs = courseText.toDoubleOrNull() ?: trueCourseDeg
-                        onApplyMotion(false, spd, crs, lat, lon)
-                    },
-                    label = { Text("Stationary (V = 0)") },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("mode_stationary_chip")
-                )
-                FilterChip(
-                    selected = localRunning,
-                    onClick = {
-                        localRunning = true
-                        val lat = latText.toDoubleOrNull()?.coerceIn(-90.0, 90.0) ?: assumedLatDeg
-                        val lon = lonText.toDoubleOrNull()?.coerceIn(-180.0, 180.0) ?: assumedLonDeg
-                        val parsedSpd = speedText.toDoubleOrNull()?.coerceIn(0.0, 60.0) ?: speedKnots
-                        val effectiveSpd = if (parsedSpd <= 0.0) 6.0 else parsedSpd
-                        if (parsedSpd <= 0.0) {
-                            speedText = String.format(Locale.US, "%.1f", effectiveSpd)
-                        }
-                        val crs = courseText.toDoubleOrNull() ?: trueCourseDeg
-                        onApplyMotion(true, effectiveSpd, crs, lat, lon)
-                    },
-                    label = { Text("Running Fix") },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("mode_running_chip")
-                )
-            }
-
-            if (localRunning) {
+            if (!phoneGpsAvailable) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -207,43 +168,45 @@ fun FarleyMotionControlCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = latText,
-                    onValueChange = { latText = it },
-                    label = { Text("LAT_A (°)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    singleLine = true,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("assumed_lat_input")
-                )
-                OutlinedTextField(
-                    value = lonText,
-                    onValueChange = { lonText = it },
-                    label = { Text("LON_A (°E)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    singleLine = true,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("assumed_lon_input")
-                )
-                FilledTonalButton(
-                    onClick = {
-                        val lat = latText.toDoubleOrNull()?.coerceIn(-90.0, 90.0) ?: assumedLatDeg
-                        val lon = lonText.toDoubleOrNull()?.coerceIn(-180.0, 180.0) ?: assumedLonDeg
-                        val spd = speedText.toDoubleOrNull()?.coerceIn(0.0, 60.0) ?: speedKnots
-                        val crs = courseText.toDoubleOrNull() ?: trueCourseDeg
-                        onApplyMotion(localRunning, spd, crs, lat, lon)
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.testTag("apply_farley_params_button")
+            if (!phoneGpsAvailable) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Apply")
+                    OutlinedTextField(
+                        value = latText,
+                        onValueChange = { latText = it },
+                        label = { Text("LAT_A (°)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("assumed_lat_input")
+                    )
+                    OutlinedTextField(
+                        value = lonText,
+                        onValueChange = { lonText = it },
+                        label = { Text("LON_A (°E)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("assumed_lon_input")
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            val lat = latText.toDoubleOrNull()?.coerceIn(-90.0, 90.0) ?: assumedLatDeg
+                            val lon = lonText.toDoubleOrNull()?.coerceIn(-180.0, 180.0) ?: assumedLonDeg
+                            val spd = speedText.toDoubleOrNull()?.coerceIn(0.0, 60.0) ?: speedKnots
+                            val crs = courseText.toDoubleOrNull() ?: trueCourseDeg
+                            onApplyMotion(spd >= 0.5, spd, crs, lat, lon)
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.testTag("apply_farley_params_button")
+                    ) {
+                        Text("Apply")
+                    }
                 }
             }
         }

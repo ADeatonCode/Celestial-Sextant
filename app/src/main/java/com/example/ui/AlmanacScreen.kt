@@ -48,7 +48,6 @@ import com.example.almanac.BodyCategory
 import com.example.almanac.CelestialBody
 import com.example.data.SightRecord
 import com.example.navigation.CelestialFixSolver
-import com.example.ui.components.LunarDistancePanel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -70,10 +69,9 @@ fun AlmanacScreen(
     onSelectBody: (CelestialBody) -> Unit
 ) {
     val standard = liveState.settings.almanacStandard
-    var section by remember { mutableStateOf(AlmanacSection.ALMANAC) }
     var query by remember { mutableStateOf("") }
     var categoryFilter by remember { mutableStateOf<BodyCategory?>(null) }
-    var aboveHorizonOnly by remember { mutableStateOf(false) }
+    val aboveHorizonOnly = true
 
     val utcDateFormatter = remember {
         SimpleDateFormat("yyyy-MM-dd  HH:mm:ss", Locale.US).apply {
@@ -86,8 +84,8 @@ fun AlmanacScreen(
     }
 
     // Pick your GPS spot if we have one; otherwise use your backup guess spot (DR).
-    val refLat = if (liveState.phoneLocation.available) liveState.phoneLocation.latitude else liveState.settings.drLatDeg
-    val refLon = if (liveState.phoneLocation.available) liveState.phoneLocation.longitude else liveState.settings.drLonDeg
+    val refLat = if (liveState.hasAssumedPosition) liveState.assumedLatDeg else 0.0
+    val refLon = if (liveState.hasAssumedPosition) liveState.assumedLonDeg else 0.0
 
     // Remember which stars and planets are above the horizon right now.
     val aboveHorizonIds = remember(liveState.skyOverlayBodies) {
@@ -107,47 +105,6 @@ fun AlmanacScreen(
                 (body.almanacNumber != null && body.almanacNumber.toString() == cleanQuery)
             matchesCat && matchesHoriz && matchesQuery
         }
-    }
-
-    if (section == AlmanacSection.STAR_MAP) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background)
-                .statusBarsPadding()
-        ) {
-            SingleChoiceSegmentedButtonRow(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
-                    .testTag("almanac_section_selector")
-            ) {
-                AlmanacSection.entries.forEachIndexed { idx, entry ->
-                    SegmentedButton(
-                        shape = SegmentedButtonDefaults.itemShape(
-                            index = idx,
-                            count = AlmanacSection.entries.size
-                        ),
-                        selected = section == entry,
-                        onClick = { section = entry },
-                        modifier = Modifier.testTag("almanac_section_${entry.name.lowercase()}")
-                    ) {
-                        Text(
-                            text = entry.label,
-                            style = MaterialTheme.typography.labelLarge
-                        )
-                    }
-                }
-            }
-            StarMapScreen(
-                liveState = liveState,
-                onLockBodyForSight = onSelectBody,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            )
-        }
-        return
     }
 
     Box(
@@ -178,68 +135,6 @@ fun AlmanacScreen(
                     )
                 }
             }
-
-            // Switch between Almanac tables and Lunar Distance (Lunars) calculator.
-            item {
-                SingleChoiceSegmentedButtonRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("almanac_section_selector")
-                ) {
-                    AlmanacSection.entries.forEachIndexed { idx, entry ->
-                        SegmentedButton(
-                            shape = SegmentedButtonDefaults.itemShape(
-                                index = idx,
-                                count = AlmanacSection.entries.size
-                            ),
-                            selected = section == entry,
-                            onClick = { section = entry },
-                            modifier = Modifier.testTag("almanac_section_${entry.name.lowercase()}")
-                        ) {
-                            Text(
-                                text = entry.label,
-                                style = MaterialTheme.typography.labelLarge
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Switch between US (USNO) and French (IMCCE) almanac naming styles.
-            item {
-                SingleChoiceSegmentedButtonRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("almanac_standard_selector")
-                ) {
-                    AlmanacStandard.entries.forEachIndexed { idx, std ->
-                        SegmentedButton(
-                            shape = SegmentedButtonDefaults.itemShape(
-                                index = idx,
-                                count = AlmanacStandard.entries.size
-                            ),
-                            selected = standard == std,
-                            onClick = { onSelectStandard(std) },
-                            modifier = Modifier.testTag("almanac_btn_${std.code.lowercase()}")
-                        ) {
-                            Text(
-                                text = if (std == AlmanacStandard.USNO) "USNO Almanac" else "IMCCE (France)",
-                                style = MaterialTheme.typography.labelLarge
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (section == AlmanacSection.LUNARS) {
-                item {
-                    LunarDistancePanel(
-                        liveState = liveState,
-                        activeFixSights = activeFixSights,
-                        onAimBody = onSelectBody
-                    )
-                }
-            } else {
 
             // Today's quick summary card (UTC clock, Aries angle, Sun size, etc.).
             item {
@@ -308,34 +203,11 @@ fun AlmanacScreen(
                             .fillMaxWidth()
                             .testTag("almanac_search_input")
                     )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = aboveHorizonOnly,
-                            onClick = { aboveHorizonOnly = !aboveHorizonOnly },
-                            label = { Text("Visible (${aboveHorizonIds.size})") },
-                            modifier = Modifier.testTag("almanac_filter_visible")
-                        )
-                        FilterChip(
-                            selected = categoryFilter == null,
-                            onClick = { categoryFilter = null },
-                            label = { Text("All (${AlmanacEngine.catalog.size})") }
-                        )
-                        FilterChip(
-                            selected = categoryFilter == BodyCategory.SOLAR_SYSTEM,
-                            onClick = { categoryFilter = BodyCategory.SOLAR_SYSTEM },
-                            label = { Text("Sun/Moon/Planets (6)") }
-                        )
-                        FilterChip(
-                            selected = categoryFilter == BodyCategory.NAVIGATIONAL_STAR,
-                            onClick = { categoryFilter = BodyCategory.NAVIGATIONAL_STAR },
-                            label = { Text("57 Stars + Polaris") }
-                        )
-                    }
+                    Text(
+                        text = "Showing bodies above the horizon (${aboveHorizonIds.size}).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 
@@ -471,7 +343,6 @@ fun AlmanacScreen(
             }
 
             item { Spacer(modifier = Modifier.height(16.dp)) }
-            }
         }
     }
 }

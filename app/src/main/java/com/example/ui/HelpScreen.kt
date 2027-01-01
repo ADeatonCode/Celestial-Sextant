@@ -76,10 +76,7 @@ private enum class HelpChapter(val label: String, val tag: String) {
 // The illustrated instruction book inside the app with pictures, steps, Sun safety tips, and a word list.
 @Composable
 fun HelpScreen(onBack: (() -> Unit)? = null) {
-    var selectedChapter by rememberSaveable { mutableStateOf(HelpChapter.ALL) }
-
-    fun show(chapter: HelpChapter): Boolean =
-        selectedChapter == HelpChapter.ALL || selectedChapter == chapter
+    fun show(chapter: HelpChapter): Boolean = true
 
     Box(
         modifier = Modifier
@@ -171,23 +168,6 @@ fun HelpScreen(onBack: (() -> Unit)? = null) {
                 }
             }
 
-            // Row of topic buttons so you can read everything or just one chapter.
-            item(key = "chapters") {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    items(HelpChapter.entries, key = { it.tag }) { chapter ->
-                        FilterChip(
-                            selected = selectedChapter == chapter,
-                            onClick = { selectedChapter = chapter },
-                            label = { Text(chapter.label) },
-                            modifier = Modifier.testTag("help_chip_${chapter.tag}")
-                        )
-                    }
-                }
-            }
-
             // Quick Start 4-Step Workflow
             if (show(HelpChapter.QUICK_START)) {
                 item(key = "quick_start") {
@@ -231,8 +211,8 @@ fun HelpScreen(onBack: (() -> Unit)? = null) {
                         ViewfinderHudDiagram()
                         Spacer(modifier = Modifier.height(6.dp))
                         GuideBullet(
-                            label = "UTC / UT Chronometer & USNO / IMCCE Toggle",
-                            body = "Celestial navigation relies on exact Greenwich time (4 seconds of time = 1 nautical mile at the equator). Tap the top-left pill to switch between USNO (UTC) and IMCCE (UT) conventions."
+                            label = "UTC Chronometer",
+                            body = "Celestial navigation relies on exact Greenwich time (4 seconds of time = 1 nautical mile at the equator). GPS time corrects the phone clock automatically. Without GPS, enter clock error in seconds on Calibrate."
                         )
                         GuideBullet(
                             label = "AR / AR OFF Toggle, Compass Drift & 1-Tap Snap AR",
@@ -247,8 +227,8 @@ fun HelpScreen(onBack: (() -> Unit)? = null) {
                             body = "Optical star tracking runs automatically on both the Sextant and Align tabs—there is no lock toggle to flip. Bring any bright star or planet inside the reticle and tap Shoot; a crisp square wraps around the aiming circle with edge ticks showing tracked drift (nothing is drawn over the star itself), and the app seamlessly falls back to damped IMU sensors if no bright point is visible."
                         )
                         GuideBullet(
-                            label = "3-Point A–B–A (Standard) & 2-Point A–B (Alternate)",
-                            body = "A–B–A 3pt (0° → 180° → 0°) is the standard mode; tap the chip beside Shoot to switch to A–B 2pt (alternate, 0° → 180°) or Auto 3× (upright only). After Shot A finishes, a compact non-blocking banner guides you to flip the phone 180° (with a Hide button) so the star and Shoot button remain visible; it auto-dismisses briefly after the flip is detected. Roll tolerance scales automatically with star altitude (±20° at the horizon up to ±40° near zenith) while still rejecting sideways tilts. When held upside-down, the HUD, AR labels, and banner rotate right-side up automatically."
+                            label = "3-Point A–B–A",
+                            body = "Every camera sight is A–B–A (0° → 180° → 0°). After Shot A, a banner asks you to flip the phone 180°; after Shot B it asks you to right the phone. Roll tolerance scales with altitude. When held upside-down, the HUD rotates right-side up automatically."
                         )
                         GuideBullet(
                             label = "Burst Capture, Stillness Gate & Sea-State Presets",
@@ -276,7 +256,7 @@ fun HelpScreen(onBack: (() -> Unit)? = null) {
                         )
                         GuideBullet(
                             label = "Red Bridge Night-Vision Mode",
-                            body = "Tap the moon icon (or switch in Calibrate) to convert every screen and diagram to deep marine red, protecting your scotopic night vision during twilight star sights."
+                            body = "When the Sun is below the horizon, every screen converts to deep marine red automatically to protect night vision."
                         )
                     }
                 }

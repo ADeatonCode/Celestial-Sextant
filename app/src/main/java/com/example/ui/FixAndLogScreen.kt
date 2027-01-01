@@ -80,7 +80,6 @@ import com.example.sensors.SightConfidenceTier
 import com.example.ui.components.FarleyMotionControlCard
 import com.example.ui.components.FarleyWorksheetCard
 import com.example.ui.components.FixSessionDialog
-import com.example.ui.components.ManualAlmanacWorksheetDialog
 import com.example.ui.components.PlottingSheetCanvas
 import com.example.ui.components.ManualSightEntry
 import com.example.ui.components.ReassignBodyDialog
@@ -123,7 +122,6 @@ fun FixAndLogScreen(
     var editingFixSession by remember { mutableStateOf<FixSessionRecord?>(null) }
     var editingSight by remember { mutableStateOf<SightRecord?>(null) }
     var reassigningSight by remember { mutableStateOf<SightRecord?>(null) }
-    var almanacSight by remember { mutableStateOf<SightRecord?>(null) }
 
     val utcFmt = remember {
         SimpleDateFormat("MMM dd • HH:mm:ss 'UTC'", Locale.US).apply {
@@ -465,13 +463,6 @@ fun FixAndLogScreen(
                 )
             }
 
-            // Expandable card showing Farley's step-by-step fix math.
-            if (fixSolution != null) {
-                item {
-                    FarleyWorksheetCard(fixSolution = fixSolution)
-                }
-            }
-
             // Optional 3-Body Simultaneous Bias-Solve hook (ΔLat, ΔLon, Δb) when 3+ sights are logged.
             val threeBodySol = activeFixState.threeBodyBiasSolution
             if (threeBodySol != null) {
@@ -619,7 +610,6 @@ fun FixAndLogScreen(
                                 onToggleInFix = { onToggleSightInFix(sight) },
                                 onAssignToFix = { targetFixId -> onAssignSightToFix(sight.id, targetFixId) },
                                 onReassignBody = { reassigningSight = sight },
-                                onOpenAlmanacForm = { almanacSight = sight },
                                 onEditNotes = { editingSight = sight },
                                 onDelete = { onDeleteSight(sight.id) }
                             )
@@ -720,19 +710,6 @@ fun FixAndLogScreen(
         )
     }
 
-    val currentAlmanac = almanacSight
-    if (currentAlmanac != null) {
-        ManualAlmanacWorksheetDialog(
-            sight = currentAlmanac,
-            assumedLatDeg = activeAssumedLat,
-            assumedLonDeg = activeAssumedLon,
-            onDismiss = { almanacSight = null },
-            onApply = { inputs, result ->
-                onUpdateSightManualAlmanac(currentAlmanac, inputs, result)
-                almanacSight = null
-            }
-        )
-    }
 }
 
 // One saved star/planet sight card with quick buttons to check it in/out of the fix,
@@ -750,7 +727,6 @@ private fun SightRecordCard(
     onToggleInFix: () -> Unit,
     onAssignToFix: (String) -> Unit,
     onReassignBody: () -> Unit,
-    onOpenAlmanacForm: () -> Unit,
     onEditNotes: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -1081,29 +1057,6 @@ private fun SightRecordCard(
                 )
             }
 
-            OutlinedButton(
-                onClick = onOpenAlmanacForm,
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("open_almanac_form_${sight.id}")
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Calculate,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = if (sight.manualAlmanac.isNotBlank()) {
-                        "Edit Manual Almanac Form"
-                    } else {
-                        "Manual Almanac Form"
-                    },
-                    style = MaterialTheme.typography.labelLarge
-                )
-            }
-
             if (sight.notes.isNotBlank()) {
                 Text(
                     text = "Note: ${sight.notes}",
@@ -1233,6 +1186,7 @@ private fun ManualSightDialog(
     var altText by remember { mutableStateOf(String.format(Locale.US, "%.2f", defaultAlt.coerceIn(0.0, 89.0))) }
     var minsAgoText by remember { mutableStateOf("0") }
     var notes by remember { mutableStateOf("") }
+    var selectedLimb by remember { mutableStateOf(if (defaultBody.hasDiskLimb) ObservedLimb.LOWER else ObservedLimb.CENTER) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1264,6 +1218,18 @@ private fun ManualSightDialog(
                                     selectedBody = body
                                     expanded = false
                                 }
+                            )
+                        }
+                    }
+                }
+                if (selectedBody.hasDiskLimb) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ObservedLimb.entries.forEach { limb ->
+                            FilterChip(
+                                selected = selectedLimb == limb,
+                                onClick = { selectedLimb = limb },
+                                label = { Text(limb.label(standard)) },
+                                modifier = Modifier.testTag("manual_limb_${limb.code.lowercase()}")
                             )
                         }
                     }
@@ -1303,7 +1269,7 @@ private fun ManualSightDialog(
                 onClick = {
                     val alt = altText.toDoubleOrNull()?.coerceIn(0.0, 90.0) ?: 0.0
                     val minsAgo = minsAgoText.toDoubleOrNull()?.coerceIn(0.0, 1440.0) ?: 0.0
-                    val limb = if (selectedBody.hasDiskLimb) ObservedLimb.LOWER else ObservedLimb.CENTER
+                    val limb = if (selectedBody.hasDiskLimb) selectedLimb else ObservedLimb.CENTER
                     onSave(selectedBody, limb, alt, defaultAz, notes, minsAgo)
                 },
                 modifier = Modifier.testTag("confirm_manual_sight_button")

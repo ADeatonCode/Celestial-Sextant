@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.almanac.AlmanacStandard
+import com.example.navigation.SextantAutomation
 import com.example.sensors.SeaStateProfile
 import kotlin.math.PI
 import kotlin.math.cos
@@ -27,14 +28,16 @@ data class SextantSettings(
     val tiltNorthArcMin: Double = 0.0,
     val tiltEastArcMin: Double = 0.0,
     val azimuthBiasDeg: Double = 0.0,
-    val temperatureCelsius: Double = 10.0,
-    val pressureHpa: Double = 1010.0,
+    val temperatureCelsius: Double = SextantAutomation.STANDARD_TEMP_C,
+    val pressureHpa: Double = SextantAutomation.STANDARD_PRESSURE_HPA,
     val observerElevationMeters: Double = 0.0,
-    val drLatDeg: Double = 37.7749,
-    val drLonDeg: Double = -122.4194,
+    val drLatDeg: Double = 0.0,
+    val drLonDeg: Double = 0.0,
+    val assumedPositionSet: Boolean = false,
+    val manualClockErrorSec: Double = 0.0,
     val nightVisionRed: Boolean = false,
     val isOpticallyCalibrated: Boolean = false,
-    // Lifeboat-Grade A–B / A–B–A & stillness gating configuration.
+    // Capture is always 3-point A–B–A; leftover keys are ignored on read.
     val abaCaptureEnabled: Boolean = true,
     val abaFlipPoints: Int = 3,
     val abaWindowSec: Int = 60,
@@ -67,29 +70,7 @@ class SextantPreferencesRepository(context: Context) {
 
     // Streams your latest settings to the rest of the app whenever anything changes.
     val settingsFlow: Flow<SextantSettings> = dataStore.data.map { prefs ->
-        SextantSettings(
-            almanacStandard = AlmanacStandard.fromCode(prefs[KEY_ALMANAC]),
-            dampingTauSec = prefs[KEY_DAMPING_TAU] ?: 1.2,
-            indexErrorArcMin = prefs[KEY_INDEX_ERROR] ?: 0.0,
-            tiltNorthArcMin = prefs[KEY_TILT_NORTH] ?: 0.0,
-            tiltEastArcMin = prefs[KEY_TILT_EAST] ?: 0.0,
-            azimuthBiasDeg = prefs[KEY_AZIMUTH_BIAS] ?: 0.0,
-            temperatureCelsius = prefs[KEY_TEMP_C] ?: 10.0,
-            pressureHpa = prefs[KEY_PRESSURE_HPA] ?: 1010.0,
-            observerElevationMeters = prefs[KEY_OBSERVER_ELEVATION_M] ?: 0.0,
-            drLatDeg = prefs[KEY_DR_LAT] ?: 37.7749,
-            drLonDeg = prefs[KEY_DR_LON] ?: -122.4194,
-            nightVisionRed = prefs[KEY_NIGHT_VISION] ?: false,
-            isOpticallyCalibrated = prefs[KEY_OPTICALLY_CALIBRATED] ?: false,
-            abaCaptureEnabled = prefs[KEY_ABA_ENABLED] ?: true,
-            abaFlipPoints = if ((prefs[KEY_ABA_FLIP_POINTS] ?: 3.0).toInt() == 2) 2 else 3,
-            abaWindowSec = (prefs[KEY_ABA_WINDOW_SEC] ?: 60.0).toInt().coerceIn(20, 180),
-            burstSampleCount = (prefs[KEY_BURST_SAMPLES] ?: 18.0).toInt().coerceIn(10, 30),
-            burstDurationMs = (prefs[KEY_BURST_DURATION_MS] ?: 1000.0).toLong().coerceIn(1000L, 10000L),
-            seaStateProfile = SeaStateProfile.fromCode(prefs[KEY_SEA_STATE_PROFILE]),
-            stillnessAccelThresholdMps2 = (prefs[KEY_STILLNESS_ACCEL] ?: 0.08).coerceIn(0.02, 1.50),
-            stillnessGyroThresholdRadPerSec = (prefs[KEY_STILLNESS_GYRO] ?: 0.02).coerceIn(0.005, 0.40)
-        )
+        readSettings(prefs)
     }
 
     // Remembers whether you already tapped "Accept" on the first-time safety warning.
@@ -104,10 +85,8 @@ class SextantPreferencesRepository(context: Context) {
         }
     }
 
-    // Remembers whether the user chose Offline Local Mode (no Google login required).
-    val offlineLocalModeFlow: Flow<Boolean> = dataStore.data.map { prefs ->
-        prefs[KEY_OFFLINE_LOCAL_MODE] ?: false
-    }
+    // Obsolete offline-mode flag is ignored; the app always starts offline-first.
+    val offlineLocalModeFlow: Flow<Boolean> = dataStore.data.map { true }
 
     suspend fun setOfflineLocalMode(enabled: Boolean) {
         dataStore.edit { prefs ->
@@ -118,45 +97,24 @@ class SextantPreferencesRepository(context: Context) {
     // Updates one or more settings and keeps every number inside safe limits.
     suspend fun updateSettings(transform: (SextantSettings) -> SextantSettings) {
         dataStore.edit { prefs ->
-            val current = SextantSettings(
-                almanacStandard = AlmanacStandard.fromCode(prefs[KEY_ALMANAC]),
-                dampingTauSec = prefs[KEY_DAMPING_TAU] ?: 1.2,
-                indexErrorArcMin = prefs[KEY_INDEX_ERROR] ?: 0.0,
-                tiltNorthArcMin = prefs[KEY_TILT_NORTH] ?: 0.0,
-                tiltEastArcMin = prefs[KEY_TILT_EAST] ?: 0.0,
-                azimuthBiasDeg = prefs[KEY_AZIMUTH_BIAS] ?: 0.0,
-                temperatureCelsius = prefs[KEY_TEMP_C] ?: 10.0,
-                pressureHpa = prefs[KEY_PRESSURE_HPA] ?: 1010.0,
-                observerElevationMeters = prefs[KEY_OBSERVER_ELEVATION_M] ?: 0.0,
-                drLatDeg = prefs[KEY_DR_LAT] ?: 37.7749,
-                drLonDeg = prefs[KEY_DR_LON] ?: -122.4194,
-                nightVisionRed = prefs[KEY_NIGHT_VISION] ?: false,
-                isOpticallyCalibrated = prefs[KEY_OPTICALLY_CALIBRATED] ?: false,
-                abaCaptureEnabled = prefs[KEY_ABA_ENABLED] ?: true,
-                abaFlipPoints = if ((prefs[KEY_ABA_FLIP_POINTS] ?: 3.0).toInt() == 2) 2 else 3,
-                abaWindowSec = (prefs[KEY_ABA_WINDOW_SEC] ?: 60.0).toInt().coerceIn(20, 180),
-                burstSampleCount = (prefs[KEY_BURST_SAMPLES] ?: 18.0).toInt().coerceIn(10, 30),
-                burstDurationMs = (prefs[KEY_BURST_DURATION_MS] ?: 1000.0).toLong().coerceIn(1000L, 10000L),
-                seaStateProfile = SeaStateProfile.fromCode(prefs[KEY_SEA_STATE_PROFILE]),
-                stillnessAccelThresholdMps2 = (prefs[KEY_STILLNESS_ACCEL] ?: 0.08).coerceIn(0.02, 1.50),
-                stillnessGyroThresholdRadPerSec = (prefs[KEY_STILLNESS_GYRO] ?: 0.02).coerceIn(0.005, 0.40)
-            )
-            val updated = transform(current)
-            prefs[KEY_ALMANAC] = updated.almanacStandard.code
+            val updated = transform(readSettings(prefs))
+            prefs[KEY_ALMANAC] = AlmanacStandard.USNO.code
             prefs[KEY_DAMPING_TAU] = updated.dampingTauSec.coerceIn(0.15, 3.5)
             prefs[KEY_INDEX_ERROR] = updated.indexErrorArcMin.coerceIn(-600.0, 600.0)
             prefs[KEY_TILT_NORTH] = updated.tiltNorthArcMin.coerceIn(-180.0, 180.0)
             prefs[KEY_TILT_EAST] = updated.tiltEastArcMin.coerceIn(-180.0, 180.0)
             prefs[KEY_AZIMUTH_BIAS] = updated.azimuthBiasDeg.coerceIn(-180.0, 180.0)
-            prefs[KEY_TEMP_C] = updated.temperatureCelsius.coerceIn(-40.0, 60.0)
-            prefs[KEY_PRESSURE_HPA] = updated.pressureHpa.coerceIn(850.0, 1080.0)
+            prefs[KEY_TEMP_C] = SextantAutomation.STANDARD_TEMP_C
+            prefs[KEY_PRESSURE_HPA] = SextantAutomation.STANDARD_PRESSURE_HPA
             prefs[KEY_OBSERVER_ELEVATION_M] = updated.observerElevationMeters.coerceIn(-500.0, 12_000.0)
             prefs[KEY_DR_LAT] = updated.drLatDeg.coerceIn(-89.9, 89.9)
             prefs[KEY_DR_LON] = updated.drLonDeg.coerceIn(-180.0, 180.0)
+            prefs[KEY_ASSUMED_POSITION_SET] = updated.assumedPositionSet
+            prefs[KEY_CLOCK_ERROR_SEC] = updated.manualClockErrorSec.coerceIn(-120.0, 120.0)
             prefs[KEY_NIGHT_VISION] = updated.nightVisionRed
             prefs[KEY_OPTICALLY_CALIBRATED] = updated.isOpticallyCalibrated
-            prefs[KEY_ABA_ENABLED] = updated.abaCaptureEnabled
-            prefs[KEY_ABA_FLIP_POINTS] = (if (updated.abaFlipPoints == 2) 2 else 3).toDouble()
+            prefs[KEY_ABA_ENABLED] = true
+            prefs[KEY_ABA_FLIP_POINTS] = 3.0
             prefs[KEY_ABA_WINDOW_SEC] = updated.abaWindowSec.coerceIn(20, 180).toDouble()
             prefs[KEY_BURST_SAMPLES] = updated.burstSampleCount.coerceIn(10, 30).toDouble()
             prefs[KEY_BURST_DURATION_MS] = updated.burstDurationMs.coerceIn(1000L, 10000L).toDouble()
@@ -164,6 +122,43 @@ class SextantPreferencesRepository(context: Context) {
             prefs[KEY_STILLNESS_ACCEL] = updated.stillnessAccelThresholdMps2.coerceIn(0.02, 1.50)
             prefs[KEY_STILLNESS_GYRO] = updated.stillnessGyroThresholdRadPerSec.coerceIn(0.005, 0.40)
         }
+    }
+
+    private fun readSettings(prefs: Preferences): SextantSettings {
+        val storedLat = prefs[KEY_DR_LAT]
+        val storedLon = prefs[KEY_DR_LON]
+        val explicitFlag = prefs[KEY_ASSUMED_POSITION_SET]
+        val assumedSet = when {
+            explicitFlag == true -> true
+            storedLat == null || storedLon == null -> false
+            SextantAutomation.isLegacySanFranciscoDefault(storedLat, storedLon) -> false
+            else -> true
+        }
+        return SextantSettings(
+            almanacStandard = AlmanacStandard.USNO,
+            dampingTauSec = prefs[KEY_DAMPING_TAU] ?: 1.2,
+            indexErrorArcMin = prefs[KEY_INDEX_ERROR] ?: 0.0,
+            tiltNorthArcMin = prefs[KEY_TILT_NORTH] ?: 0.0,
+            tiltEastArcMin = prefs[KEY_TILT_EAST] ?: 0.0,
+            azimuthBiasDeg = prefs[KEY_AZIMUTH_BIAS] ?: 0.0,
+            temperatureCelsius = SextantAutomation.STANDARD_TEMP_C,
+            pressureHpa = SextantAutomation.STANDARD_PRESSURE_HPA,
+            observerElevationMeters = prefs[KEY_OBSERVER_ELEVATION_M] ?: 0.0,
+            drLatDeg = storedLat ?: 0.0,
+            drLonDeg = storedLon ?: 0.0,
+            assumedPositionSet = assumedSet,
+            manualClockErrorSec = (prefs[KEY_CLOCK_ERROR_SEC] ?: 0.0).coerceIn(-120.0, 120.0),
+            nightVisionRed = prefs[KEY_NIGHT_VISION] ?: false,
+            isOpticallyCalibrated = prefs[KEY_OPTICALLY_CALIBRATED] ?: false,
+            abaCaptureEnabled = true,
+            abaFlipPoints = 3,
+            abaWindowSec = (prefs[KEY_ABA_WINDOW_SEC] ?: 60.0).toInt().coerceIn(20, 180),
+            burstSampleCount = (prefs[KEY_BURST_SAMPLES] ?: 18.0).toInt().coerceIn(10, 30),
+            burstDurationMs = (prefs[KEY_BURST_DURATION_MS] ?: 1000.0).toLong().coerceIn(1000L, 10000L),
+            seaStateProfile = SeaStateProfile.fromCode(prefs[KEY_SEA_STATE_PROFILE]),
+            stillnessAccelThresholdMps2 = (prefs[KEY_STILLNESS_ACCEL] ?: 0.08).coerceIn(0.02, 1.50),
+            stillnessGyroThresholdRadPerSec = (prefs[KEY_STILLNESS_GYRO] ?: 0.02).coerceIn(0.005, 0.40)
+        )
     }
 
     private companion object {
@@ -178,6 +173,8 @@ class SextantPreferencesRepository(context: Context) {
         val KEY_OBSERVER_ELEVATION_M = doublePreferencesKey("observer_elevation_m")
         val KEY_DR_LAT = doublePreferencesKey("dr_lat")
         val KEY_DR_LON = doublePreferencesKey("dr_lon")
+        val KEY_ASSUMED_POSITION_SET = booleanPreferencesKey("assumed_position_set")
+        val KEY_CLOCK_ERROR_SEC = doublePreferencesKey("manual_clock_error_sec")
         val KEY_NIGHT_VISION = booleanPreferencesKey("night_vision_red")
         val KEY_OPTICALLY_CALIBRATED = booleanPreferencesKey("optically_calibrated")
         val KEY_DISCLAIMER_ACCEPTED = booleanPreferencesKey("navigation_disclaimer_accepted")

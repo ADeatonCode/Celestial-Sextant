@@ -186,11 +186,19 @@ fun SextantCameraScreen(
     var zoomRatio by remember { mutableFloatStateOf(1f) }
     var maxZoomRatio by remember { mutableFloatStateOf(8f) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
-    var aeLocked by remember { mutableStateOf(false) }
+    val nearestBodyId = liveState.skyOverlayBodies.minByOrNull { it.angularDistanceDeg }?.id
+    val aeLocked = com.example.navigation.SextantAutomation.aeLockForTarget(
+        bodyId = if (liveState.autoSelectClosest) nearestBodyId else liveState.selectedBody.id,
+        abaInProgress = liveState.abaState.inProgress,
+        abaBodyId = liveState.abaState.lockedBodyId
+    )
     var exposureCompIndex by remember { mutableIntStateOf(0) }
-    var showSkyOverlay by remember { mutableStateOf(true) }
+    val showSkyOverlay = com.example.navigation.SextantAutomation.showArLabels(
+        isSlewing = liveState.sensor.isSlewing,
+        opticalLocked = liveState.opticalLock.isLocked,
+        capturing = liveState.burstCapture.capturing
+    )
     var showCompassTipDialog by remember { mutableStateOf(false) }
-    var showStarMap by remember { mutableStateOf(false) }
     var viewportWidthPx by remember { mutableIntStateOf(0) }
     var viewportHeightPx by remember { mutableIntStateOf(0) }
     var showUnidentifiedFlash by remember { mutableStateOf(false) }
@@ -417,27 +425,11 @@ fun SextantCameraScreen(
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.primary
                             )
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(MaterialTheme.colorScheme.primaryContainer)
-                                    .clickable {
-                                        val next = if (liveState.settings.almanacStandard == AlmanacStandard.USNO) {
-                                            AlmanacStandard.IMCCE
-                                        } else {
-                                            AlmanacStandard.USNO
-                                        }
-                                        onSelectAlmanac(next)
-                                    }
-                                    .padding(horizontal = 7.dp, vertical = 3.dp)
-                                    .testTag("hud_almanac_toggle")
-                            ) {
-                                Text(
-                                    text = liveState.settings.almanacStandard.shortLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                            }
+                            Text(
+                                text = "UTC",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
                         }
                     }
 
@@ -486,58 +478,12 @@ fun SextantCameraScreen(
                             }
                         }
 
-                        Surface(
-                            color = if (showSkyOverlay) {
-                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.9f)
-                            } else {
-                                MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { showSkyOverlay = !showSkyOverlay }
-                                .testTag("hud_ar_sky_toggle")
-                        ) {
+                        if (aeLocked) {
                             Text(
-                                text = if (showSkyOverlay) "AR" else "AR OFF",
+                                text = "AE LCK",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (showSkyOverlay) {
-                                    MaterialTheme.colorScheme.secondary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                color = MaterialTheme.colorScheme.primary
                             )
-                        }
-
-                        if (hasCameraPermission) {
-                            // AE/ISO Exposure Lock button for filtered Sun sights (optical star lock is automatic).
-                            Surface(
-                                color = if (aeLocked) {
-                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f)
-                                } else {
-                                    MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { aeLocked = !aeLocked }
-                                    .testTag("hud_ae_lock_toggle")
-                            ) {
-                                Text(
-                                    text = if (aeLocked) "AE LCK" else "AE",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = if (aeLocked) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (aeLocked) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp)
-                                )
-                            }
                         }
 
                         Surface(
@@ -583,27 +529,6 @@ fun SextantCameraScreen(
                             }
                         }
 
-                        Surface(
-                            color = if (liveState.settings.nightVisionRed) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
-                            },
-                            shape = CircleShape,
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            IconButton(
-                                onClick = onToggleNightVision,
-                                modifier = Modifier.testTag("night_vision_toggle")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.NightsStay,
-                                    contentDescription = stringResource(R.string.night_vision_cd),
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
                     }
                 }
 
@@ -1079,7 +1004,7 @@ fun SextantCameraScreen(
                     autoChipTestTag = "body_chip_closest",
                     bodyChipTestTagPrefix = "body_chip_",
                     skyOverlayBodies = liveState.skyOverlayBodies,
-                    onOpenStarMap = { showStarMap = true }
+                    onOpenStarMap = null
                 )
 
                 // Target Almanac Preview + Limb (LL / UL / CTR for Sun & Moon)
@@ -1185,78 +1110,12 @@ fun SextantCameraScreen(
                         }
                     }
 
-                    // Limb pills (LL / UL / CTR for Sun & Moon with explicit SD so zero double-counting)
                     if (activePreviewBody?.hasDiskLimb == true) {
-                        val sdVal = liveState.ephemeris.semiDiameterArcMin
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            listOf(ObservedLimb.LOWER, ObservedLimb.UPPER, ObservedLimb.CENTER).forEach { limb ->
-                                val isSel = liveState.selectedLimb == limb
-                                val sdHint = when (limb) {
-                                    ObservedLimb.LOWER -> String.format(Locale.US, " +%.0f'", sdVal)
-                                    ObservedLimb.UPPER -> String.format(Locale.US, " −%.0f'", sdVal)
-                                    ObservedLimb.CENTER -> " 0'"
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(
-                                            if (isSel) MaterialTheme.colorScheme.primaryContainer
-                                            else MaterialTheme.colorScheme.surfaceVariant
-                                        )
-                                        .clickable { onSelectLimb(limb) }
-                                        .padding(horizontal = 7.dp, vertical = 5.dp)
-                                        .testTag("limb_${limb.code.lowercase()}")
-                                ) {
-                                    Text(
-                                        text = "${limb.label(liveState.settings.almanacStandard)}$sdHint",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (isSel) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Damping Presets + Micrometer Fine Trim
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        DampingPresetChip("Light", 0.35, liveState.sensor.dampingTauSec, onUpdateDampingTau)
-                        DampingPresetChip("Swell", 1.20, liveState.sensor.dampingTauSec, onUpdateDampingTau)
-                        DampingPresetChip("Heavy", 2.60, liveState.sensor.dampingTauSec, onUpdateDampingTau)
-                    }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        IconButton(
-                            onClick = { onAdjustMicrometer(liveState.micrometerTrimDeg - 0.5) },
-                            modifier = Modifier
-                                .size(34.dp)
-                                .testTag("micrometer_minus")
-                        ) {
-                            Icon(Icons.Outlined.Remove, contentDescription = "Decrease micrometer trim", modifier = Modifier.size(16.dp))
-                        }
                         Text(
-                            text = String.format(Locale.US, "%+.1f°", liveState.micrometerTrimDeg),
+                            text = "CTR",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        IconButton(
-                            onClick = { onAdjustMicrometer(liveState.micrometerTrimDeg + 0.5) },
-                            modifier = Modifier
-                                .size(34.dp)
-                                .testTag("micrometer_plus")
-                        ) {
-                            Icon(Icons.Outlined.Add, contentDescription = "Increase micrometer trim", modifier = Modifier.size(16.dp))
-                        }
                     }
                 }
 
@@ -1376,17 +1235,6 @@ fun SextantCameraScreen(
                                 )
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (abaState.lastRejectionMessage != null &&
-                                    liveState.settings.seaStateProfile == SeaStateProfile.CALM_ASHORE
-                                ) {
-                                    TextButton(
-                                        onClick = { onApplySeaStateProfile(SeaStateProfile.MODERATE_SWELL) },
-                                        enabled = !liveState.burstCapture.capturing,
-                                        modifier = Modifier.testTag("aba_use_swell_button")
-                                    ) {
-                                        Text("Use Swell", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                                    }
-                                }
                                 if (abaState.inProgress) {
                                     TextButton(
                                         onClick = onResetAbaSequence,
@@ -1401,54 +1249,12 @@ fun SextantCameraScreen(
                     }
                 }
 
-                // Primary Action Row: A–B–A / Auto 3× Toggle + Shoot CTA
+                // Primary Action Row: Shoot CTA. Capture is always 3-point A–B–A.
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        color = if (abaEnabled) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .height(48.dp)
-                            .border(
-                                width = 1.dp,
-                                color = if (abaEnabled) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.secondary
-                                },
-                                shape = RoundedCornerShape(14.dp)
-                            )
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable(enabled = !liveState.burstCapture.capturing) { onToggleAbaMode() }
-                            .padding(horizontal = 10.dp)
-                            .testTag("aba_mode_toggle")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            val modeLabel = when {
-                                !abaEnabled -> "Auto 3×"
-                                liveState.settings.abaFlipPoints == 2 -> "A–B 2pt"
-                                else -> "A–B–A 3pt"
-                            }
-                            Text(
-                                text = modeLabel,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = if (abaEnabled) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.secondary
-                                }
-                            )
-                        }
-                    }
-
                     Button(
                         interactionSource = shootInteractionSource,
                         onClick = {
@@ -1568,16 +1374,5 @@ fun SextantCameraScreen(
         )
     }
 
-    if (showStarMap) {
-        StarMapScreen(
-            liveState = liveState,
-            onLockBodyForSight = { body ->
-                onSelectBody(body)
-                showStarMap = false
-            },
-            onBack = { showStarMap = false },
-            modifier = Modifier.fillMaxSize()
-        )
-    }
     } // end root Box
 }
