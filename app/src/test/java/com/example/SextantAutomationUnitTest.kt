@@ -15,13 +15,14 @@ import org.junit.Test
 class SextantAutomationUnitTest {
 
     @Test
-    fun cameraSunAndMoonLimbIsCenterWhileOpticalLockIsCentroid() {
+    fun cameraSunAndMoonLimbComesFromOpticalLockAndStarsStayCenter() {
         val sun = AlmanacEngine.bodyById("SUN")
         val moon = AlmanacEngine.bodyById("MOON")
         val sirius = AlmanacEngine.bodyById("SIRIUS")
-        assertEquals(ObservedLimb.CENTER, SextantAutomation.cameraLimb(sun))
-        assertEquals(ObservedLimb.CENTER, SextantAutomation.cameraLimb(moon))
-        assertEquals(ObservedLimb.CENTER, SextantAutomation.cameraLimb(sirius))
+        assertEquals(ObservedLimb.LOWER, SextantAutomation.cameraLimbFromLock(sun, "LOWER"))
+        assertEquals(ObservedLimb.UPPER, SextantAutomation.cameraLimbFromLock(moon, "UPPER"))
+        assertNull(SextantAutomation.cameraLimbFromLock(sun, null))
+        assertEquals(ObservedLimb.CENTER, SextantAutomation.cameraLimbFromLock(sirius, null))
     }
 
     @Test

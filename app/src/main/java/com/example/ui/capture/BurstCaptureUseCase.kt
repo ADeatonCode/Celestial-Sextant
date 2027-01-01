@@ -40,12 +40,18 @@ object SightCaptureMath {
         lastFrameTsMs: Long
     ): Boolean {
         val isFresh = (nowMs - lock.timestampMs) in 0L..MAX_OPTICAL_LOCK_AGE_MS
+        val limbOk = if (lock.lockedBodyId.equals("SUN", true) || lock.lockedBodyId.equals("MOON", true)) {
+            lock.limbDetected && (lock.chosenLimb == "LOWER" || lock.chosenLimb == "UPPER")
+        } else {
+            true
+        }
         return lock.enabled &&
             lock.isLocked &&
             isFresh &&
             !lock.frameRejectedFastMotion &&
             lock.confidence >= MIN_OPTICAL_LOCK_CONFIDENCE &&
-            lock.timestampMs > lastFrameTsMs
+            lock.timestampMs > lastFrameTsMs &&
+            limbOk
     }
 
     // Drops the highest and lowest trimFraction of readings so a single bump can't ruin a sight.
@@ -272,6 +278,19 @@ class BurstCaptureUseCase(
                 }
                 sleepMs(40L)
             }
+        }
+
+        val diskBody = readOpticalLock().lockedBodyId.let {
+            it.equals("SUN", true) || it.equals("MOON", true)
+        }
+        if (samples.size < config.minQuietSamples && diskBody) {
+            collectedBurstSamples.addAll(samples)
+            lastBurstSamples = collectedBurstSamples.toList()
+            return LifeboatAccuracyMath.evaluateBurstStillness(samples, config).copy(
+                passed = false,
+                failureReason = readOpticalLock().limbRejectReason
+                    ?: "${readOpticalLock().lockedBodyId ?: "Sun/Moon"} limb not found: re-center / adjust zoom / check filter."
+            )
         }
 
         if (samples.size < config.minQuietSamples) {

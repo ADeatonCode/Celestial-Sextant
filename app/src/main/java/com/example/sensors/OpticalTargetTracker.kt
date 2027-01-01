@@ -50,7 +50,14 @@ data class OpticalLockState(
     val angularSpeedDegPerSec: Double = 0.0,
     val frameRejectedFastMotion: Boolean = false,
     val timestampMs: Long = 0L,
-    val lockedBodyId: String? = null
+    val lockedBodyId: String? = null,
+    val limbDetected: Boolean = false,
+    val chosenLimb: String? = null,
+    val limbRejectReason: String? = null,
+    val edgeContrast: Double = 0.0,
+    val edgeResidualPx: Double = 0.0,
+    val diskRadiusPx: Double = 0.0,
+    val expectedSdPx: Double = 0.0
 )
 
 /**

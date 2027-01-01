@@ -322,7 +322,8 @@ class SextantViewModel(
         val optLock = camState.opticalLock
         val burst = camState.burst
         val banner = camState.banner
-        val effectiveLimb = SextantAutomation.cameraLimb(inputs.body)
+        val effectiveLimb = SextantAutomation.cameraLimbFromLock(inputs.body, optLock.chosenLimb)
+            ?: if (inputs.body.hasDiskLimb) ObservedLimb.LOWER else ObservedLimb.CENTER
         val assumed = SextantAutomation.resolveAssumedPosition(
             phoneLoc = phoneLoc,
             typedLatDeg = inputs.prefs.drLatDeg,
@@ -754,6 +755,19 @@ class SextantViewModel(
         return assumed
     }
 
+    private fun limbDiagnosticExtra(): Map<String, Any?> {
+        val lock = _opticalLockState.value
+        return mapOf(
+            "chosenLimb" to (lock.chosenLimb ?: "NONE"),
+            "limbDetected" to lock.limbDetected,
+            "edgeContrast" to lock.edgeContrast,
+            "edgeResidualPx" to lock.edgeResidualPx,
+            "diskRadiusPx" to lock.diskRadiusPx,
+            "expectedSdPx" to lock.expectedSdPx,
+            "limbRejectReason" to lock.limbRejectReason
+        )
+    }
+
     private fun liveStillnessConfig(): StillnessGateConfig {
         val tel = sensorEngine.telemetry.value
         val profile = SextantAutomation.selectSeaState(tel.accelNormMps2, tel.gyroNormRadPerSec)
@@ -1059,7 +1073,14 @@ class SextantViewModel(
     ) {
         if (_burstCapture.value.capturing) return
         if (requireAssumedPosition() == null) return
-        val effectiveLimb = SextantAutomation.cameraLimb(body)
+        val resolvedAlignLimb = SextantAutomation.cameraLimbFromLock(body, _opticalLockState.value.chosenLimb)
+        if (body.hasDiskLimb && resolvedAlignLimb == null) {
+            val msg = SextantAutomation.limbRejectMessage(body.id, _opticalLockState.value.limbRejectReason)
+            _statusBanner.value = msg
+            DiagnosticLogger.logFallback("limb_edge", msg)
+            return
+        }
+        val effectiveLimb = resolvedAlignLimb ?: ObservedLimb.CENTER
         selectBody(body)
         selectLimb(effectiveLimb)
 
@@ -1607,7 +1628,32 @@ class SextantViewModel(
             effectiveAba.lockedBodyId?.takeIf { !stepIsUnidentified }?.let { AlmanacEngine.bodyById(it) }
                 ?: overrideBody ?: _selectedBody.value
         }
-        val lockedLimb = ObservedLimb.CENTER
+        val resolvedLimb = if (stepIsUnidentified || !lockedBody.hasDiskLimb) {
+            ObservedLimb.CENTER
+        } else {
+            SextantAutomation.cameraLimbFromLock(lockedBody, _opticalLockState.value.chosenLimb)
+        }
+        if (!stepIsUnidentified && lockedBody.hasDiskLimb && resolvedLimb == null) {
+            val msg = SextantAutomation.limbRejectMessage(lockedBody.id, _opticalLockState.value.limbRejectReason)
+            _abaState.value = effectiveAba.copy(lastRejectionMessage = msg)
+            _statusBanner.value = msg
+            DiagnosticLogger.logFallback("limb_edge", msg)
+            return
+        }
+        if (step != AbaStep.SHOT_A && effectiveAba.lockedLimb != null && resolvedLimb != null &&
+            lockedBody.hasDiskLimb && resolvedLimb != effectiveAba.lockedLimb
+        ) {
+            val msg = "A–B–A limb changed: keep the same ${effectiveAba.lockedLimb.code} limb"
+            _abaState.value = effectiveAba.copy(lastRejectionMessage = msg)
+            _statusBanner.value = msg
+            DiagnosticLogger.logFallback("limb_edge", msg)
+            return
+        }
+        val lockedLimb = if (step != AbaStep.SHOT_A && effectiveAba.lockedLimb != null) {
+            effectiveAba.lockedLimb
+        } else {
+            resolvedLimb ?: ObservedLimb.CENTER
+        }
         val config = liveStillnessConfig()
 
         // Check optical-axis roll alignment before starting the burst (scaled for high altitudes).
@@ -1673,10 +1719,23 @@ class SextantViewModel(
 
                 if (!eval.passed) {
                     val reason = eval.failureReason ?: "Stillness gate failed — hold steady and re-shoot ${step.shortLabel}."
-                    DiagnosticLogger.logFallback("stillness_gate", reason)
+                    DiagnosticLogger.logFallback(
+                        if (reason.contains("limb", ignoreCase = true)) "limb_edge" else "stillness_gate",
+                        reason
+                    )
                     _abaState.value = _abaState.value.copy(lastRejectionMessage = reason)
                     _statusBanner.value = "Re-shoot ${step.shortLabel}: $reason"
                     return@launch
+                }
+                if (!stepIsUnidentified && lockedBody.hasDiskLimb) {
+                    val afterLimb = SextantAutomation.cameraLimbFromLock(lockedBody, _opticalLockState.value.chosenLimb)
+                    if (afterLimb == null || afterLimb != lockedLimb) {
+                        val msg = SextantAutomation.limbRejectMessage(lockedBody.id, _opticalLockState.value.limbRejectReason)
+                        DiagnosticLogger.logFallback("limb_edge", msg)
+                        _abaState.value = _abaState.value.copy(lastRejectionMessage = msg)
+                        _statusBanner.value = "Re-shoot ${step.shortLabel}: $msg"
+                        return@launch
+                    }
                 }
 
                 val shot = AbaShotResult(
@@ -2096,7 +2155,7 @@ class SextantViewModel(
                             gpsAvailable = phoneLoc.available,
                             burstSamples = burstCaptureUseCase.lastBurstSamples,
                             stillness = config,
-                            extra = mapOf(
+                            extra = limbDiagnosticExtra() + mapOf(
                                 "abaPoints" to 3,
                                 "shotA" to shotA.thetaDeg,
                                 "shotB" to shotB.thetaDeg,

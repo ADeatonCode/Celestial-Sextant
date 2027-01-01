@@ -575,7 +575,9 @@ fun SextantCameraScreen(
                                 }
                                 AlmanacEngine.correctAltitude(
                                     sextantAltDeg = liveState.opticalLock.compensatedAltDeg,
-                                    limb = liveState.selectedLimb,
+                                    limb = liveState.opticalLock.chosenLimb?.let {
+                                        com.example.almanac.ObservedLimb.fromCode(it)
+                                    } ?: liveState.selectedLimb,
                                     ephemeris = liveState.ephemeris,
                                     standard = liveState.settings.almanacStandard,
                                     indexErrorArcMin = liveEffIeArcMin,
@@ -616,6 +618,21 @@ fun SextantCameraScreen(
                                 } else {
                                     MaterialTheme.colorScheme.error
                                 }
+                            )
+                        }
+                        val limbReject = liveState.opticalLock.limbRejectReason
+                        if (!limbReject.isNullOrBlank() && liveState.selectedBody.hasDiskLimb) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = com.example.navigation.SextantAutomation.limbRejectMessage(
+                                    liveState.selectedBody.id,
+                                    limbReject
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("limb_reject_banner")
                             )
                         }
                         Spacer(modifier = Modifier.height(4.dp))

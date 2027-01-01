@@ -85,12 +85,19 @@ object SextantAutomation {
         return localHour < 6 || localHour >= 18
     }
 
-    /**
-     * Optical Lock measures a brightness centroid, so camera Sun/Moon sights
-     * reduce as CENTER. An explicit limb is only for a hand-logged sight.
-     */
-    fun cameraLimb(body: CelestialBody): ObservedLimb {
-        return ObservedLimb.CENTER
+    fun cameraLimbFromLock(body: CelestialBody, chosenLimbCode: String?): ObservedLimb? {
+        if (!body.hasDiskLimb) return ObservedLimb.CENTER
+        return when (chosenLimbCode?.uppercase()) {
+            "LOWER" -> ObservedLimb.LOWER
+            "UPPER" -> ObservedLimb.UPPER
+            else -> null
+        }
+    }
+
+    fun limbRejectMessage(bodyId: String, detail: String? = null): String {
+        val name = if (bodyId.equals("MOON", true)) "Moon" else "Sun"
+        val extra = detail?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+        return "$name limb not found: re-center / adjust zoom / check filter.$extra"
     }
 
     fun selectSeaState(accelNormMps2: Double, gyroNormRadPerSec: Double): SeaStateProfile {
