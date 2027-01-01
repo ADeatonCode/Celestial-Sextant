@@ -81,6 +81,8 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.auth.AuthScreen
 import com.example.auth.signOutUser
+import com.example.diagnostics.DiagnosticExport
+import com.example.diagnostics.DiagnosticLogger
 import com.example.data.LocalOfflineSightStore
 import com.example.data.SextantPreferencesRepository
 import com.example.data.SightRepository
@@ -125,6 +127,7 @@ enum class SextantTab(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DiagnosticLogger.start(applicationContext)
         enableEdgeToEdge() // Lets the app fill the whole screen, edge to edge.
         setContent {
             CelestialSextantAppRoot()
@@ -591,6 +594,14 @@ private fun AuthenticatedSextantShell(
                                 onSyncDrFromPhoneGps = viewModel::syncDrFromPhoneGps,
                                 onOpenHelp = { showHelpScreen = true },
                                 onOpenDebugBenchmark = { showDebugScreen = true },
+                                onExportDiagnostics = {
+                                    val ok = DiagnosticExport.share(context.applicationContext)
+                                    if (!ok) {
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("No diagnostic files to export yet.")
+                                        }
+                                    }
+                                },
                                 isOfflineMode = isOfflineMode,
                                 pendingOfflineCounts = pendingOfflineCounts,
                                 onSyncOfflineToCloud = viewModel::syncOfflineDataToCloud,

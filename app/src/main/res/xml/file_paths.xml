@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path
+        name="diagnostics_export"
+        path="diagnostics_export/" />
+    <external-files-path
+        name="diagnostics"
+        path="diagnostics/" />
+    <files-path
+        name="diagnostics_internal"
+        path="diagnostics/" />
+</paths>

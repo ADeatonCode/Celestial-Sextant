@@ -186,6 +186,11 @@ class BurstCaptureUseCase(
     private val nowNs: () -> Long = { System.nanoTime() },
     private val sleepMs: suspend (Long) -> Unit = { delay(it) }
 ) {
+    @Volatile
+    var lastBurstSamples: List<BurstImuSample> = emptyList()
+        private set
+    private val collectedBurstSamples = mutableListOf<BurstImuSample>()
+
     suspend fun runThreeReadingStillnessBurst(
         config: StillnessGateConfig,
         labelPrefix: String,
@@ -193,6 +198,8 @@ class BurstCaptureUseCase(
     ): BurstEvaluationResult {
         val totalReadings = readingCount.coerceAtLeast(1)
         val results = mutableListOf<BurstEvaluationResult>()
+        collectedBurstSamples.clear()
+        lastBurstSamples = emptyList()
         for (readingIdx in 1..totalReadings) {
             val reading = runStillnessGatedBurst(
                 config = config,
@@ -217,6 +224,10 @@ class BurstCaptureUseCase(
         readingIndex: Int = 1,
         totalReadings: Int = 1
     ): BurstEvaluationResult {
+        if (readingIndex <= 1) {
+            collectedBurstSamples.clear()
+            lastBurstSamples = emptyList()
+        }
         val samples = mutableListOf<BurstImuSample>()
         val targetCount = config.burstSampleCount.coerceIn(10, 30)
         val durationMs = config.burstDurationMs.coerceIn(1000L, 10000L)
@@ -283,6 +294,8 @@ class BurstCaptureUseCase(
             }
         }
 
+        collectedBurstSamples.addAll(samples)
+        lastBurstSamples = collectedBurstSamples.toList()
         return LifeboatAccuracyMath.evaluateBurstStillness(samples, config)
     }
 }

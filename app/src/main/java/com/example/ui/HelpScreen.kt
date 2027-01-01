@@ -472,6 +472,10 @@ fun HelpScreen(onBack: (() -> Unit)? = null) {
                             label = "Lifeboat A–B–A Settings, Sea-State Presets & Backyard Benchmark",
                             body = "In Calibrate → Lifeboat A–B–A & Stillness Gate, toggle A–B–A mode, pick a Sea-State preset (Calm / Ashore, Moderate Swell, or Rough / Offshore), and tune the bracket window (20–180 s), burst sample count (10–30), accel threshold, and gyro threshold. Tap Open Benchmark & Diagnostics to run a 60s flat-surface static drift test, a terrestrial A–B–A flip test, and inspect full SensorManager & Camera2 capability readouts (OIS, AF infinity, AE lock, intrinsics, timestamp source)."
                         )
+                        GuideBullet(
+                            label = "Always-on diagnostics",
+                            body = "The sextant quietly records a compact sensor, camera, GPS, and sight log for each app session so accuracy problems can be traced to hardware or software. Nothing extra is switched on. To share a session, open Calibrate and tap Export diagnostics. Logs stay on the phone until you export them."
+                        )
                         Surface(
                             color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
                             shape = RoundedCornerShape(12.dp),

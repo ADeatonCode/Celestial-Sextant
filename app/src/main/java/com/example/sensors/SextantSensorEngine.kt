@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.util.Log
+import com.example.diagnostics.DiagnosticLogger
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
@@ -140,12 +141,36 @@ class CameraClockOffsetTracker(
     private var offsetNsInternal: Long = 0L
     private var minObservedDeltaNs: Long = 0L
     private var mismatchStreak: Int = 0
+    private var relockCountInternal: Int = 0
 
     val isOffsetActive: Boolean
         get() = synchronized(lock) { offsetActiveInternal }
 
     val offsetNs: Long
         get() = synchronized(lock) { offsetNsInternal }
+
+    val relockCount: Int
+        get() = synchronized(lock) { relockCountInternal }
+
+    data class Snapshot(
+        val offsetActive: Boolean,
+        val offsetNs: Long,
+        val relockCount: Int,
+        val mismatchStreak: Int,
+        val seenRealtime: Boolean
+    ) {
+        val mode: String get() = if (offsetActive) "locked_offset" else "pass_through"
+    }
+
+    fun snapshot(): Snapshot = synchronized(lock) {
+        Snapshot(
+            offsetActive = offsetActiveInternal,
+            offsetNs = offsetNsInternal,
+            relockCount = relockCountInternal,
+            mismatchStreak = mismatchStreak,
+            seenRealtime = seenRealtime
+        )
+    }
 
     fun alignToImuClock(cameraTimestampNs: Long, imuNowNs: Long): Long {
         if (cameraTimestampNs <= 0L || imuNowNs <= 0L) return cameraTimestampNs
@@ -198,7 +223,11 @@ class CameraClockOffsetTracker(
     fun reset() {
         synchronized(lock) {
             seenRealtime = false
-            clearOffsetLocked()
+            offsetActiveInternal = false
+            offsetNsInternal = 0L
+            minObservedDeltaNs = 0L
+            mismatchStreak = 0
+            relockCountInternal = 0
         }
     }
 
@@ -207,9 +236,13 @@ class CameraClockOffsetTracker(
         minObservedDeltaNs = rawDeltaNs
         offsetNsInternal = rawDeltaNs - estimatedPipelineLatencyNs
         mismatchStreak = 0
+        relockCountInternal += 1
     }
 
     private fun clearOffsetLocked() {
+        if (offsetActiveInternal) {
+            relockCountInternal += 1
+        }
         offsetActiveInternal = false
         offsetNsInternal = 0L
         minObservedDeltaNs = 0L
@@ -577,6 +610,8 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
 
     private var lastGyroTimestampNs: Long = 0L
     private var lastUpdateTimestampNs: Long = 0L
+    private var lastMagUt: Double = Double.NaN
+    private var lastLoggedRelockCount: Int = 0
 
     // How fast you are currently turning the phone (degrees per second).
     private var smoothedAngularSpeedDegPerSec: Double = 0.0
@@ -671,20 +706,32 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
     // Returns the phone's exact interpolated tilt at a camera frame's shutter timestamp.
     fun samplePoseAtTimestampNs(targetTimestampNs: Long): BackCameraPose? {
         val imuNowNs = poseHistory.latestTimestampNs() ?: return null
+        val before = cameraClockTracker.snapshot()
         val alignedNs = cameraClockTracker.alignToImuClock(targetTimestampNs, imuNowNs)
-        val offsetActive = cameraClockTracker.isOffsetActive
+        val after = cameraClockTracker.snapshot()
+        val offsetActive = after.offsetActive
+        val relocked = after.relockCount != lastLoggedRelockCount
+        if (relocked) lastLoggedRelockCount = after.relockCount
+        DiagnosticLogger.logCameraClock(after.mode, after.offsetNs, relocked)
         if (offsetActive != loggedClockOffsetActive) {
             loggedClockOffsetActive = offsetActive
             if (offsetActive) {
                 Log.i(
-                    "SextantSensorEngine",
+                    DiagnosticLogger.TAG_CAMERA,
                     "Detected non-REALTIME camera clock; applying offset ${cameraClockTracker.offsetNs / 1_000_000L} ms"
                 )
             } else {
-                Log.i("SextantSensorEngine", "Camera clock returned to REALTIME base; cleared offset")
+                Log.i(DiagnosticLogger.TAG_CAMERA, "Camera clock returned to REALTIME base; cleared offset")
             }
         }
-        return poseHistory.sampleAt(alignedNs)
+        val pose = poseHistory.sampleAt(alignedNs)
+        if (pose == null) {
+            DiagnosticLogger.logFallback(
+                "pose_lookup_miss",
+                "cameraTs=$targetTimestampNs alignedTs=$alignedNs imuNow=$imuNowNs mode=${after.mode} prev=${before.mode}"
+            )
+        }
+        return pose
     }
 
     // Captures a single hardware-timestamped IMU snapshot for stillness gating and benchmark tests.
@@ -731,6 +778,7 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         ) {
             compassAccuracy = CompassAccuracy.fromSensorStatus(accuracy)
             _telemetry.value = _telemetry.value.copy(compassAccuracy = compassAccuracy)
+            Log.d(DiagnosticLogger.TAG_SENSOR, "Compass accuracy ${compassAccuracy.shortLabel}")
         }
     }
 
@@ -861,6 +909,11 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
         if (event.accuracy >= 0) {
             compassAccuracy = CompassAccuracy.fromSensorStatus(event.accuracy)
         }
+        val bx = event.values[0]
+        val by = event.values[1]
+        val bz = event.values[2]
+        lastMagUt = kotlin.math.sqrt((bx * bx + by * by + bz * bz).toDouble())
+        DiagnosticLogger.offerMagSample(bx, by, bz, compassAccuracy)
     }
 
     // Reads which way gravity pulls. If the main rotation sensor is working, this just
@@ -999,6 +1052,18 @@ class SextantSensorEngine(context: Context) : SensorEventListener {
             rawWave.addLast(latestRawAccelAltDeg.toFloat())
             if (dampedWave.size >= 60) dampedWave.removeFirst()
             dampedWave.addLast(dampedAltDeg.toFloat())
+
+            DiagnosticLogger.offerSensorSample(
+                timestampNs = timestampNs,
+                accelNormMps2 = latestAccelNormMps2,
+                gyroNormRadPerSec = latestGyroNormRadPerSec,
+                pitchDeg = fusedAltDeg,
+                rollDeg = fusedOpticalRollDeg,
+                fusedAltDeg = fusedAltDeg,
+                dampedAltDeg = dampedAltDeg,
+                magUtValue = lastMagUt,
+                compass = compassAccuracy
+            )
 
             _telemetry.value = SensorTelemetry(
                 rawAltitudeDeg = latestRawAccelAltDeg,

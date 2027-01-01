@@ -12,6 +12,8 @@ import com.example.almanac.CelestialBody
 import com.example.almanac.EphemerisData
 import com.example.almanac.ObservedLimb
 import com.example.ui.components.ManualSightEntry
+import com.example.diagnostics.DiagnosticLogger
+import com.example.diagnostics.DiagnosticSightLog
 import com.example.data.FixSessionRecord
 import com.example.data.LocalOfflineSightStore
 import com.example.data.SextantPreferencesRepository
@@ -338,6 +340,10 @@ class SextantViewModel(
             cachedDeclinationEpochMs = inputs.utc
             cachedDeclinationDeg = geoField.declination.toDouble()
             sensorEngine.setMagneticDeclination(cachedDeclinationDeg)
+            DiagnosticLogger.noteDeclination(
+                cachedDeclinationDeg,
+                if (phoneLoc.available) "gps" else "saved"
+            )
         }
 
         // Refresh the whole 64-body sky catalog only once a second (or if you move / change settings).
@@ -625,6 +631,12 @@ class SextantViewModel(
         viewModelScope.launch {
             preferencesRepository.settingsFlow.collect { prefs ->
                 sensorEngine.setDampingTau(prefs.dampingTauSec)
+                DiagnosticLogger.writeCapabilityHeader(
+                    report = _deviceCapabilities.value,
+                    settings = prefs,
+                    fovDeg = _cameraVerticalFovDeg.value,
+                    trimDeg = _micrometerTrimDeg.value
+                )
             }
         }
         // Tick the UTC clock 5 times a second so time reads crisp and live.
@@ -657,6 +669,13 @@ class SextantViewModel(
 
     fun setDeviceCapabilities(report: DeviceCapabilityReport) {
         _deviceCapabilities.value = report
+        DiagnosticLogger.noteTimestampSource(report.camera.sensorTimestampSourceLabel)
+        DiagnosticLogger.writeCapabilityHeader(
+            report = report,
+            settings = settings.value,
+            fovDeg = _cameraVerticalFovDeg.value,
+            trimDeg = _micrometerTrimDeg.value
+        )
     }
 
     fun cancelAbaSequence() {
@@ -699,6 +718,7 @@ class SextantViewModel(
         val clamped = fovDeg.coerceIn(20.0, 110.0)
         if (kotlin.math.abs(_cameraVerticalFovDeg.value - clamped) > 0.2) {
             _cameraVerticalFovDeg.value = clamped
+            DiagnosticLogger.noteFov(clamped)
         }
     }
 
@@ -1531,9 +1551,18 @@ class SextantViewModel(
                     readingCount = totalReadings
                 )
                 val midUtcEpochMs = (startEpoch + System.currentTimeMillis()) / 2L
+                DiagnosticLogger.logBurst(
+                    label = "${step.shortLabel}: $bodyLabel",
+                    samples = burstCaptureUseCase.lastBurstSamples,
+                    config = config,
+                    passed = eval.passed,
+                    sigmaArcMin = eval.sigmaArcMin
+                )
+                DiagnosticLogger.logTiming("aba_${step.shortLabel}_burst", System.currentTimeMillis() - startEpoch)
 
                 if (!eval.passed) {
                     val reason = eval.failureReason ?: "Stillness gate failed — hold steady and re-shoot ${step.shortLabel}."
+                    DiagnosticLogger.logFallback("stillness_gate", reason)
                     _abaState.value = _abaState.value.copy(lastRejectionMessage = reason)
                     _statusBanner.value = "Re-shoot ${step.shortLabel}: $reason"
                     return@launch
@@ -1709,6 +1738,39 @@ class SextantViewModel(
                                     tMidEpochMs = abReduction.tMidEpochMs
                                 )
                             }
+                            val hcAb = if (stepIsUnidentified) null else {
+                                DiagnosticSightLog.hcZn(refLat, refLon, record.ghaDeg, record.decDeg).first
+                            }
+                            DiagnosticSightLog.logSight(
+                                record = record,
+                                settings = prefs,
+                                rawHsDeg = abReduction.thetaMidDeg,
+                                trimDeg = _micrometerTrimDeg.value,
+                                correction = if (stepIsUnidentified) null else AlmanacEngine.correctAltitude(
+                                    sextantAltDeg = abReduction.thetaMidDeg,
+                                    limb = lockedLimb,
+                                    ephemeris = AlmanacEngine.computeEphemeris(lockedBody, abReduction.tMidEpochMs, prefs.almanacStandard),
+                                    standard = prefs.almanacStandard,
+                                    indexErrorArcMin = prefs.effectiveIndexErrorArcMin(record.azimuthDeg),
+                                    heightOfEyeMeters = 0.0,
+                                    artificialHorizon = true,
+                                    temperatureCelsius = prefs.temperatureCelsius,
+                                    pressureHpa = prefs.pressureHpa,
+                                    observerLatDeg = refLat,
+                                    observerElevationMeters = prefs.observerElevationMeters
+                                ),
+                                hcDeg = hcAb,
+                                znDeg = record.azimuthDeg,
+                                utcSource = "system_clock",
+                                gpsAvailable = phoneLoc.available,
+                                burstSamples = burstCaptureUseCase.lastBurstSamples,
+                                stillness = config,
+                                extra = mapOf(
+                                    "abaPoints" to 2,
+                                    "shotA" to shotA.thetaDeg,
+                                    "shotB" to shot.thetaDeg
+                                )
+                            )
                             val saveResult = sightRepository.saveSightWithStatus(record)
                             val nextHistory = (effectiveAba.recentDeltaFlipHistoryArcMin + abReduction.deltaFlipArcMin).takeLast(8)
                             _abaState.value = AbaSequenceUiState(
@@ -1890,6 +1952,40 @@ class SextantViewModel(
                                 tMidEpochMs = reduction.tMidEpochMs
                             )
                         }
+                        val hcAba = if (stepIsUnidentified) null else {
+                            DiagnosticSightLog.hcZn(refLat, refLon, record.ghaDeg, record.decDeg).first
+                        }
+                        DiagnosticSightLog.logSight(
+                            record = record,
+                            settings = prefs,
+                            rawHsDeg = reduction.thetaMidDeg,
+                            trimDeg = _micrometerTrimDeg.value,
+                            correction = if (stepIsUnidentified) null else AlmanacEngine.correctAltitude(
+                                sextantAltDeg = reduction.thetaMidDeg,
+                                limb = lockedLimb,
+                                ephemeris = AlmanacEngine.computeEphemeris(lockedBody, reduction.tMidEpochMs, prefs.almanacStandard),
+                                standard = prefs.almanacStandard,
+                                indexErrorArcMin = prefs.effectiveIndexErrorArcMin(record.azimuthDeg),
+                                heightOfEyeMeters = 0.0,
+                                artificialHorizon = true,
+                                temperatureCelsius = prefs.temperatureCelsius,
+                                pressureHpa = prefs.pressureHpa,
+                                observerLatDeg = refLat,
+                                observerElevationMeters = prefs.observerElevationMeters
+                            ),
+                            hcDeg = hcAba,
+                            znDeg = record.azimuthDeg,
+                            utcSource = "system_clock",
+                            gpsAvailable = phoneLoc.available,
+                            burstSamples = burstCaptureUseCase.lastBurstSamples,
+                            stillness = config,
+                            extra = mapOf(
+                                "abaPoints" to 3,
+                                "shotA" to shotA.thetaDeg,
+                                "shotB" to shotB.thetaDeg,
+                                "shotAPrime" to shot.thetaDeg
+                            )
+                        )
                         val saveResult = sightRepository.saveSightWithStatus(record)
                         val nextHistory = (effectiveAba.recentDeltaFlipHistoryArcMin + reduction.deltaFlipArcMin).takeLast(8)
                         _abaState.value = AbaSequenceUiState(
@@ -1926,6 +2022,11 @@ class SextantViewModel(
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DiagnosticLogger.logException("captureAbaStep", e)
+                throw e
             } finally {
                 _burstCapture.value = BurstCaptureState()
             }
@@ -1995,6 +2096,16 @@ class SextantViewModel(
                 sampleCount = 0,
                 label = "Reading 1/$totalReadings: $bodyLabel…"
             )
+            val autoBurstSamples = mutableListOf<BurstImuSample>()
+            val autoStillness = StillnessGateConfig(
+                burstSampleCount = prefs.burstSampleCount,
+                accelThresholdMps2 = prefs.stillnessAccelThresholdMps2,
+                gyroThresholdRadPerSec = prefs.stillnessGyroThresholdRadPerSec,
+                minQuietSamples = 5,
+                abaWindowSec = prefs.abaWindowSec,
+                burstDurationMs = prefs.burstDurationMs
+            )
+            val autoStartMs = System.currentTimeMillis()
             try {
                 for (readingIdx in 1..totalReadings) {
                     val altSamples = mutableListOf<Double>()
@@ -2015,6 +2126,18 @@ class SextantViewModel(
                                 altSamples += lock.compensatedAltDeg.coerceIn(-5.0, 90.0)
                                 deltaAltSamples += lock.deltaAltDeg
                                 jitterSamples += sensorEngine.telemetry.value.jitterArcMin
+                                val snapLock = sensorEngine.telemetry.value
+                                autoBurstSamples += BurstImuSample(
+                                    timestampNs = if (snapLock.latestTimestampNs > 0L) snapLock.latestTimestampNs else System.nanoTime(),
+                                    altitudeDeg = lock.compensatedAltDeg,
+                                    azimuthDeg = lock.compensatedAzDeg,
+                                    opticalRollDeg = snapLock.opticalRollDeg,
+                                    accelNormMps2 = snapLock.accelNormMps2,
+                                    gyroNormRadPerSec = snapLock.gyroNormRadPerSec,
+                                    hasAccel = snapLock.hasAccelerometer,
+                                    hasGyro = snapLock.hasGyroscope,
+                                    fromOpticalLock = true
+                                )
                                 usedOpticalFrames = altSamples.size
                                 val overallDone = (readingIdx - 1) * samplesPerReading + usedOpticalFrames
                                 _burstCapture.value = BurstCaptureState(
@@ -2031,6 +2154,10 @@ class SextantViewModel(
                     val fellBackToSensors = useOpticalLock && usedOpticalFrames < 3
                     if (!useOpticalLock || fellBackToSensors) {
                         if (fellBackToSensors) {
+                            DiagnosticLogger.logFallback(
+                                "optical_lock",
+                                "Auto 3× reading $readingIdx fell back to fused sensors ($usedOpticalFrames optical frames)"
+                            )
                             altSamples.clear()
                             jitterSamples.clear()
                             deltaAltSamples.clear()
@@ -2042,6 +2169,17 @@ class SextantViewModel(
                             val hs = (snap.fusedAltitudeDeg + _micrometerTrimDeg.value).coerceIn(-5.0, 90.0)
                             altSamples += hs
                             jitterSamples += snap.jitterArcMin
+                            autoBurstSamples += BurstImuSample(
+                                timestampNs = if (snap.latestTimestampNs > 0L) snap.latestTimestampNs else System.nanoTime(),
+                                altitudeDeg = hs,
+                                azimuthDeg = snap.fusedAzimuthDeg,
+                                opticalRollDeg = snap.opticalRollDeg,
+                                accelNormMps2 = snap.accelNormMps2,
+                                gyroNormRadPerSec = snap.gyroNormRadPerSec,
+                                hasAccel = snap.hasAccelerometer,
+                                hasGyro = snap.hasGyroscope,
+                                fromOpticalLock = false
+                            )
                             val overallDone = (readingIdx - 1) * samplesPerReading + i
                             _burstCapture.value = BurstCaptureState(
                                 capturing = true,
@@ -2091,6 +2229,46 @@ class SextantViewModel(
                     isUnidentified = isUnidentified,
                     notes = notes
                 )
+                DiagnosticLogger.logBurst(
+                    label = "Auto3x: $bodyLabel",
+                    samples = autoBurstSamples,
+                    config = autoStillness,
+                    passed = autoBurstSamples.count {
+                        it.isQuiet(autoStillness.accelThresholdMps2, autoStillness.gyroThresholdRadPerSec)
+                    } >= autoStillness.minQuietSamples,
+                    sigmaArcMin = readingSigmaArcMin
+                )
+                DiagnosticLogger.logTiming("auto3x_capture", System.currentTimeMillis() - autoStartMs)
+                val autoCorrection = if (isUnidentified) null else AlmanacEngine.correctAltitude(
+                    sextantAltDeg = avg.meanRawHsDeg,
+                    limb = lockedLimb,
+                    ephemeris = AlmanacEngine.computeEphemeris(lockedBody, avg.meanEpochMs, prefs.almanacStandard),
+                    standard = prefs.almanacStandard,
+                    indexErrorArcMin = prefs.effectiveIndexErrorArcMin(record.azimuthDeg),
+                    heightOfEyeMeters = 0.0,
+                    artificialHorizon = true,
+                    temperatureCelsius = prefs.temperatureCelsius,
+                    pressureHpa = prefs.pressureHpa,
+                    observerLatDeg = avg.refLat,
+                    observerElevationMeters = prefs.observerElevationMeters
+                )
+                val autoHc = if (isUnidentified) null else DiagnosticSightLog.hcZn(
+                    avg.refLat, avg.refLon, record.ghaDeg, record.decDeg
+                ).first
+                DiagnosticSightLog.logSight(
+                    record = record,
+                    settings = prefs,
+                    rawHsDeg = avg.meanRawHsDeg,
+                    trimDeg = _micrometerTrimDeg.value,
+                    correction = autoCorrection,
+                    hcDeg = autoHc,
+                    znDeg = record.azimuthDeg,
+                    utcSource = "system_clock",
+                    gpsAvailable = avg.phoneLocationAvailable,
+                    burstSamples = autoBurstSamples,
+                    stillness = autoStillness,
+                    extra = mapOf("spreadArcMin" to avg.spreadArcMin, "opticalFallback" to avg.anySensorFallback)
+                )
 
                 val saveResult = sightRepository.saveSightWithStatus(record)
                 if (saveResult.isSuccess) {
@@ -2119,6 +2297,11 @@ class SextantViewModel(
                 } else {
                     _statusBanner.value = "Could not save sight: ${saveResult.exceptionOrNull()?.localizedMessage ?: "Unknown error"}"
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DiagnosticLogger.logException("captureDampedSight", e)
+                throw e
             } finally {
                 _burstCapture.value = BurstCaptureState()
             }

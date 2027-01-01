@@ -60,6 +60,16 @@ Accessible via **Calibrate → Open Benchmark & Diagnostics**:
 ### 7. Illustrated Field Manual (`Help` Tab)
 Opened from **Calibrate**, covering Quick Start, Viewfinder HUD, A–B–A roll-flip & stillness gates, Sky Alignment, `Ha → Ho` equations, 64-body Almanac, Farley Fix & 3-Body Bias Solve, confidence badges, solar filter safety, Backyard Benchmark mode, and a complete navigator's glossary.
 
+### 8. Always-on diagnostics
+Each app session writes a compact JSON Lines log (sensor summaries, camera timing, GPS quality, and per-sight corrections) under app-specific storage. There is no logging switch. Export from **Calibrate → Export diagnostics**, or pull without root:
+
+```bash
+adb pull /sdcard/Android/data/com.aistudio.celestialsextant.mrxvkp/files/diagnostics/
+python3 tools/diagnostics/analyze_sextant_log.py ./diagnostics/
+```
+
+See `tools/diagnostics/README.md` for the report contents and storage limits (last 10 sessions or 20 MB).
+
 ---
 
 ## Project Structure
@@ -89,12 +99,13 @@ app/src/main/java/com/example/
 │   ├── OpticalTargetTracker.kt               # Sub-pixel centroid lock & pinhole un-rotation
 │   ├── ThreeStarAlignSolver.kt               # 1/2/3-body sky alignment & horizon tilt plane solver
 │   └── PhoneLocationTracker.kt               # Fused GPS location & elevation tracker
+├── diagnostics/                              # Always-on session logger, rotation, FileProvider export
 └── ui/
     ├── SextantCameraScreen.kt                # Live viewfinder, inner 5% reticle, A-B-A strip, AE LCK
     ├── AlignScreen.kt                        # Dedicated 1/2/3-body sky alignment camera screen
     ├── AlmanacScreen.kt                      # 64-body offline Almanac browser & filter
     ├── FixAndLogScreen.kt                    # Plotting sheet, Farley fix, 3-body card, confidence badges
-    ├── CalibrateScreen.kt                    # Sensor/refraction/A-B-A settings + Help & Debug launchers
+    ├── CalibrateScreen.kt                    # Sensor/refraction/A-B-A settings + Help, Debug, Export diagnostics
     ├── DebugBenchmarkScreen.kt               # Backyard static drift, terrestrial A-B-A, & capability screen
     ├── HelpScreen.kt                         # Illustrated in-app field manual
     ├── SextantViewModel.kt                   # Shared reactive state, A-B-A workflow, burst capture, rolling avg

@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.diagnostics.DiagnosticLogger
 import com.example.sensors.BackCameraOrientationMath
 import com.example.sensors.BackCameraPose
 import com.example.sensors.OpticalFrameExtractor
@@ -276,6 +277,12 @@ internal fun CameraXPreviewLayer(
                         val poseAzDeg = poseAtShutter?.azimuthDeg ?: live.sensor.fusedAzimuthDeg
                         // Use full -180..+180° optical roll so upside-down Shot B frames un-rotate accurately.
                         val poseRollDeg = poseAtShutter?.opticalRollDeg ?: live.sensor.opticalRollDeg
+                        if (poseAtShutter == null) {
+                            DiagnosticLogger.logFallback(
+                                "pose_fallback_latest",
+                                "cameraTs=${imageProxy.imageInfo.timestamp} using latest fused pose"
+                            )
+                        }
 
                         val offset = OpticalOffsetMath.computeAngularOffsetFromPinhole(
                             dxPx = vx - viewW / 2f,
@@ -301,6 +308,15 @@ internal fun CameraXPreviewLayer(
                         lastNormX = normX
                         lastNormY = normY
 
+                        DiagnosticLogger.offerCameraFrame(
+                            cameraTimestampNs = imageProxy.imageInfo.timestamp,
+                            sensorTimestampNs = live.sensor.latestTimestampNs,
+                            poseHit = poseAtShutter != null,
+                            fallbackLatest = poseAtShutter == null,
+                            confidence = det.confidence,
+                            rejected = fastMotion,
+                            locked = !fastMotion
+                        )
                         currentCallback(
                             OpticalLockState(
                                 enabled = true,
