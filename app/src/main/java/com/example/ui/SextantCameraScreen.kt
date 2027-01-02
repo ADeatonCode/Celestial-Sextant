@@ -619,6 +619,23 @@ fun SextantCameraScreen(
                                     MaterialTheme.colorScheme.error
                                 }
                             )
+                            val hudLimb = com.example.navigation.LimbDisplay.liveSightLabel(
+                                hasDiskLimb = liveState.selectedBody.hasDiskLimb ||
+                                    liveState.abaState.lockedBodyId.equals("SUN", true) ||
+                                    liveState.abaState.lockedBodyId.equals("MOON", true),
+                                chosenLimbCode = liveState.opticalLock.chosenLimb,
+                                lockedLimbCode = liveState.abaState.lockedLimb?.code,
+                                abaInProgress = liveState.abaState.inProgress
+                            )
+                            if (hudLimb != null) {
+                                Column(modifier = Modifier.testTag("hud_limb_metric")) {
+                                    HudMetric(
+                                        label = "LIMB",
+                                        value = hudLimb,
+                                        highlight = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
                         }
                         val limbReject = liveState.opticalLock.limbRejectReason
                         if (!limbReject.isNullOrBlank() && liveState.selectedBody.hasDiskLimb) {
@@ -1127,13 +1144,16 @@ fun SextantCameraScreen(
                         }
                     }
 
-                    if (activePreviewBody?.hasDiskLimb == true) {
-                        Text(
-                            text = "CTR",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    val previewLimb = com.example.navigation.LimbDisplay.liveSightLabel(
+                        hasDiskLimb = activePreviewBody?.hasDiskLimb == true,
+                        chosenLimbCode = liveState.opticalLock.chosenLimb,
+                        lockedLimbCode = liveState.abaState.lockedLimb?.code,
+                        abaInProgress = liveState.abaState.inProgress
+                    )
+                    com.example.ui.components.LimbLabel(
+                        label = previewLimb,
+                        testTag = "hud_limb_label"
+                    )
                 }
 
                 if (hasCameraPermission) {
@@ -1216,6 +1236,18 @@ fun SextantCameraScreen(
                                         if (windowRemSec != null) append(" • ${windowRemSec}s")
                                         append(if (isStillNow) " • STILL" else " • HOLD")
                                         append(oisFlag)
+                                        append(
+                                            com.example.navigation.LimbDisplay.abaPromptSuffix(
+                                                com.example.navigation.LimbDisplay.liveSightLabel(
+                                                    hasDiskLimb = liveState.selectedBody.hasDiskLimb ||
+                                                        abaState.lockedBodyId.equals("SUN", true) ||
+                                                        abaState.lockedBodyId.equals("MOON", true),
+                                                    chosenLimbCode = liveState.opticalLock.chosenLimb,
+                                                    lockedLimbCode = abaState.lockedLimb?.code,
+                                                    abaInProgress = abaState.inProgress
+                                                )
+                                            )
+                                        )
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,

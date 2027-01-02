@@ -427,7 +427,12 @@ fun FixAndLogScreen(
                                                 .background(lopColor, CircleShape)
                                         )
                                         Text(
-                                            text = red.sight.bodyName.ifBlank { red.sight.bodyId },
+                                            text = com.example.navigation.LimbDisplay.bodyTitle(
+                                                bodyName = red.sight.bodyName.ifBlank { red.sight.bodyId },
+                                                bodyId = red.sight.bodyId,
+                                                limbCode = red.sight.limb,
+                                                captureMode = red.sight.captureMode
+                                            ),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = lopColor
                                         )
@@ -780,9 +785,15 @@ private fun SightRecordCard(
                                 )
                             }
                             Text(
-                                text = "${sight.bodyName} (${sight.limb})",
+                                text = com.example.navigation.LimbDisplay.bodyTitle(
+                                    bodyName = sight.bodyName,
+                                    bodyId = sight.bodyId,
+                                    limbCode = sight.limb,
+                                    captureMode = sight.captureMode
+                                ),
                                 style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.testTag("sight_limb_${sight.id}")
                             )
                             Surface(
                                 color = MaterialTheme.colorScheme.primaryContainer,
@@ -958,6 +969,14 @@ private fun SightRecordCard(
                 DataCell("Alt (Ho)", AlmanacEngine.formatDegMin(sight.observedAltDeg))
                 DataCell("Alt (Ha)", AlmanacEngine.formatDegMin(sight.sextantAltDeg))
                 DataCell("Zn (Calc)", String.format(Locale.US, "%05.1f°", calculatedZnDeg))
+                val sightLimb = com.example.navigation.LimbDisplay.savedSightLabel(
+                    bodyId = sight.bodyId,
+                    limbCode = sight.limb,
+                    captureMode = sight.captureMode
+                )
+                if (sightLimb != null) {
+                    DataCell("Limb", sightLimb)
+                }
                 DataCell("Offset", offsetLabel, valueColor = offsetColor)
             }
 
