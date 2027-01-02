@@ -53,6 +53,11 @@ object DiagnosticSightLog {
                 "body" to record.bodyName,
                 "bodyId" to record.bodyId,
                 "limb" to record.limb,
+                "limbLabel" to com.example.navigation.LimbDisplay.savedSightLabel(
+                    bodyId = record.bodyId,
+                    limbCode = record.limb,
+                    captureMode = record.captureMode
+                ),
                 "captureMode" to record.captureMode,
                 "seaState" to settings.seaStateProfile.code,
                 "rawHsDeg" to rawHsDeg,

@@ -29,7 +29,11 @@ data class PhoneLocationState(
     val hasPermission: Boolean = false,
     val satelliteCount: Int = 0,
     val gpsTimeMs: Long = 0L,
-    val clockOffsetMs: Long = 0L
+    val clockOffsetMs: Long = 0L,
+    val speedKnots: Double = 0.0,
+    val hasSpeed: Boolean = false,
+    val bearingDeg: Double = 0.0,
+    val hasBearing: Boolean = false
 )
 
 /**
@@ -77,6 +81,8 @@ class PhoneLocationTracker(context: Context) {
         val clockOffset = if (gpsTime > 0L) gpsTime - System.currentTimeMillis() else 0L
         val extrasSats = loc.extras?.getInt("satellites", 0) ?: 0
         val sats = if (satellitesUsedInFix > 0) satellitesUsedInFix else extrasSats
+        val speedKt = if (loc.hasSpeed()) (loc.speed * 1.943844).toDouble().coerceIn(0.0, 80.0) else 0.0
+        val bearing = if (loc.hasBearing()) loc.bearing.toDouble() else 0.0
         val state = PhoneLocationState(
             latitude = loc.latitude.coerceIn(-90.0, 90.0),
             longitude = loc.longitude.coerceIn(-180.0, 180.0),
@@ -87,7 +93,11 @@ class PhoneLocationTracker(context: Context) {
             hasPermission = true,
             satelliteCount = sats,
             gpsTimeMs = gpsTime,
-            clockOffsetMs = clockOffset
+            clockOffsetMs = clockOffset,
+            speedKnots = speedKt,
+            hasSpeed = loc.hasSpeed(),
+            bearingDeg = bearing,
+            hasBearing = loc.hasBearing()
         )
         _locationState.value = state
         DiagnosticLogger.logGps(

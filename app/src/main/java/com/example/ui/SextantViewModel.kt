@@ -23,6 +23,7 @@ import com.example.data.SightRecord
 import com.example.data.SightRepository
 import com.example.navigation.CelestialFixSolution
 import com.example.navigation.CelestialFixSolver
+import com.example.navigation.SextantAutomation
 import com.example.navigation.ManualAlmanacInputs
 import com.example.navigation.ManualAlmanacResult
 import com.example.navigation.ManualAlmanacWorksheet
@@ -96,15 +97,16 @@ class SextantViewModel(
         initialValue = 0 to 0
     )
 
-    fun syncOfflineDataToCloud() {
+    fun syncOfflineDataToCloud(silent: Boolean = false) {
         val local = offlineStore ?: return
         val cloud = cloudSyncRepo ?: return
         if (isOfflineMode) return
         viewModelScope.launch {
             val res = local.syncToCloud(cloud)
+            if (silent && res.uploadedFixes == 0 && res.uploadedSights == 0) return@launch
             _statusBanner.value = when {
                 res.uploadedFixes == 0 && res.uploadedSights == 0 && res.failedSights == 0 ->
-                    "No offline data waiting to sync."
+                    if (silent) return@launch else "No offline data waiting to sync."
                 res.failedSights > 0 ->
                     "Synced ${res.uploadedFixes} fix(es) & ${res.uploadedSights} sight(s); ${res.failedSights} left on device to retry."
                 else ->
@@ -116,7 +118,7 @@ class SextantViewModel(
     private val _utcEpochMs = MutableStateFlow(System.currentTimeMillis())
     private val _selectedBody = MutableStateFlow(AlmanacEngine.catalog.first())
     private var hasAutoPickedInitialBody = false
-    private val _selectedLimb = MutableStateFlow(ObservedLimb.LOWER)
+    private val _selectedLimb = MutableStateFlow(ObservedLimb.CENTER)
     private val _micrometerTrimDeg = MutableStateFlow(0.0)
     private val _cameraVerticalFovDeg = MutableStateFlow(54.0)
     // Optical target locking is always active automatically whenever the camera sees a bright object.
@@ -320,10 +322,26 @@ class SextantViewModel(
         val optLock = camState.opticalLock
         val burst = camState.burst
         val banner = camState.banner
-        val effectiveLimb = if (inputs.body.hasDiskLimb) inputs.limb else ObservedLimb.CENTER
-
-        val refLat = if (phoneLoc.available) phoneLoc.latitude else inputs.prefs.drLatDeg
-        val refLon = if (phoneLoc.available) phoneLoc.longitude else inputs.prefs.drLonDeg
+        val effectiveLimb = SextantAutomation.cameraLimbFromLock(inputs.body, optLock.chosenLimb)
+            ?: if (inputs.body.hasDiskLimb) ObservedLimb.LOWER else ObservedLimb.CENTER
+        val assumed = SextantAutomation.resolveAssumedPosition(
+            phoneLoc = phoneLoc,
+            typedLatDeg = inputs.prefs.drLatDeg,
+            typedLonDeg = inputs.prefs.drLonDeg,
+            typedPositionSet = inputs.prefs.assumedPositionSet
+        )
+        val hasAssumedPosition = assumed != null
+        val refLat = assumed?.latDeg ?: 0.0
+        val refLon = assumed?.lonDeg ?: 0.0
+        val clock = SextantAutomation.resolveClockCorrection(phoneLoc, inputs.prefs.manualClockErrorSec)
+        val elevationM = SextantAutomation.observerElevationMeters(phoneLoc)
+        val livePrefs = inputs.prefs.copy(
+            temperatureCelsius = SextantAutomation.STANDARD_TEMP_C,
+            pressureHpa = SextantAutomation.STANDARD_PRESSURE_HPA,
+            observerElevationMeters = elevationM,
+            abaCaptureEnabled = true,
+            abaFlipPoints = 3
+        )
         if (cachedDeclinationLat.isNaN() ||
             kotlin.math.abs(refLat - cachedDeclinationLat) > 0.1 ||
             kotlin.math.abs(refLon - cachedDeclinationLon) > 0.1 ||
@@ -351,13 +369,25 @@ class SextantViewModel(
             utcEpochMs = inputs.utc,
             latQuantized = (refLat * 10_000.0).toInt(),
             lonQuantized = (refLon * 10_000.0).toInt(),
-            standard = inputs.prefs.almanacStandard,
-            tempQuantized = (inputs.prefs.temperatureCelsius * 10.0).toInt(),
-            pressQuantized = (inputs.prefs.pressureHpa * 10.0).toInt(),
-            elevQuantized = (inputs.prefs.observerElevationMeters * 10.0).toInt(),
+            standard = livePrefs.almanacStandard,
+            tempQuantized = (livePrefs.temperatureCelsius * 10.0).toInt(),
+            pressQuantized = (livePrefs.pressureHpa * 10.0).toInt(),
+            elevQuantized = (livePrefs.observerElevationMeters * 10.0).toInt(),
             selectedBodyId = inputs.body.id
         )
-        val skySnapshot = cachedSky?.takeIf { it.key == skyKey } ?: run {
+        val skySnapshot = if (!hasAssumedPosition) {
+            CachedSkySnapshot(
+                key = skyKey,
+                selectedEphemeris = AlmanacEngine.computeEphemeris(
+                    body = inputs.body,
+                    epochMs = inputs.utc,
+                    standard = livePrefs.almanacStandard
+                ),
+                predictedHcDeg = 0.0,
+                predictedZnDeg = 0.0,
+                visibleBodies = emptyList()
+            )
+        } else cachedSky?.takeIf { it.key == skyKey } ?: run {
             val selectedEp = AlmanacEngine.computeEphemeris(
                 body = inputs.body,
                 epochMs = inputs.utc,
@@ -433,7 +463,7 @@ class SextantViewModel(
         }
 
         val ephemeris = skySnapshot.selectedEphemeris
-        val hsDeg = (sensor.dampenedAltitudeDeg + inputs.trim).coerceIn(-89.5, 90.0)
+        val hsDeg = sensor.dampenedAltitudeDeg.coerceIn(-89.5, 90.0)
         val liveEffIeArcMin = inputs.prefs.effectiveIndexErrorForRollArcMin(
             skySnapshot.predictedZnDeg,
             sensor.trackingOpticalRollDeg
@@ -446,13 +476,13 @@ class SextantViewModel(
             indexErrorArcMin = liveEffIeArcMin,
             heightOfEyeMeters = 0.0,
             artificialHorizon = true,
-            temperatureCelsius = inputs.prefs.temperatureCelsius,
-            pressureHpa = inputs.prefs.pressureHpa,
+            temperatureCelsius = livePrefs.temperatureCelsius,
+            pressureHpa = livePrefs.pressureHpa,
             observerLatDeg = refLat,
-            observerElevationMeters = inputs.prefs.observerElevationMeters
+            observerElevationMeters = livePrefs.observerElevationMeters
         )
         // Instantaneous unlagged fused altitude matches the samples recorded during sensor bursts.
-        val fusedHsDeg = (sensor.fusedAltitudeDeg + inputs.trim).coerceIn(-89.5, 90.0)
+        val fusedHsDeg = sensor.fusedAltitudeDeg.coerceIn(-89.5, 90.0)
         val fusedCorrection = AlmanacEngine.correctAltitude(
             sextantAltDeg = fusedHsDeg,
             limb = effectiveLimb,
@@ -461,10 +491,10 @@ class SextantViewModel(
             indexErrorArcMin = liveEffIeArcMin,
             heightOfEyeMeters = 0.0,
             artificialHorizon = true,
-            temperatureCelsius = inputs.prefs.temperatureCelsius,
-            pressureHpa = inputs.prefs.pressureHpa,
+            temperatureCelsius = livePrefs.temperatureCelsius,
+            pressureHpa = livePrefs.pressureHpa,
             observerLatDeg = refLat,
-            observerElevationMeters = inputs.prefs.observerElevationMeters
+            observerElevationMeters = livePrefs.observerElevationMeters
         )
 
         // Calibrated optical pointing (applies roll-projected Index Error, 3-star horizon tilt & AR compass bias)
@@ -473,7 +503,7 @@ class SextantViewModel(
             sensor.trackingOpticalRollDeg
         )
         val calibratedTrackingAltDeg = (
-            sensor.trackingAltitudeDeg + inputs.trim + trackingEffIeArcMin / 60.0
+            sensor.trackingAltitudeDeg + trackingEffIeArcMin / 60.0
             ).coerceIn(-89.5, 89.5)
         val calibratedTrackingAzDeg = BackCameraOrientationMath.normalizeAzimuth(
             sensor.trackingAzimuthDeg + inputs.prefs.azimuthBiasDeg
@@ -495,16 +525,36 @@ class SextantViewModel(
             body.copy(angularDistanceDeg = angDist)
         }
 
+        val sunHc = skySnapshot.visibleBodies.firstOrNull { it.id == "SUN" }?.hcDeg
+            ?: if (hasAssumedPosition) {
+                val sunEp = AlmanacEngine.computeEphemeris(
+                    AlmanacEngine.bodyById("SUN"),
+                    inputs.utc,
+                    livePrefs.almanacStandard
+                )
+                CelestialFixSolver.computeHcAndZn(refLat, refLon, sunEp.ghaDeg, sunEp.decDeg).second
+            } else {
+                null
+            }
+        val localHour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        val nightRed = SextantAutomation.nightVisionFromSunAltitude(sunHc, localHour)
+
         LiveSextantUiState(
             utcEpochMs = inputs.utc,
             selectedBody = inputs.body,
             selectedLimb = effectiveLimb,
-            micrometerTrimDeg = inputs.trim,
+            micrometerTrimDeg = 0.0,
+            hasAssumedPosition = hasAssumedPosition,
+            assumedLatDeg = refLat,
+            assumedLonDeg = refLon,
+            clockCorrectionMs = clock.correctionMs,
+            clockCorrectionSource = clock.source,
+            nightVisionRed = nightRed,
             cameraVerticalFovDeg = vFovDeg,
             calibratedTrackingAltDeg = calibratedTrackingAltDeg,
             calibratedTrackingAzimuthDeg = calibratedTrackingAzDeg,
             calibratedDampedAzimuthDeg = calibratedDampedAzDeg,
-            settings = inputs.prefs,
+            settings = livePrefs.copy(nightVisionRed = nightRed),
             sensor = sensor,
             phoneLocation = phoneLoc,
             ephemeris = ephemeris,
@@ -574,16 +624,31 @@ class SextantViewModel(
             allSights.filter { it.fixId == resolvedFixId }
         }
 
-        val runningFix = activeSession?.runningFix ?: inputs.unassignedMotion.runningFix
-        val speedKnots = activeSession?.speedKnots ?: inputs.unassignedMotion.speedKnots
-        val trueCourseDeg = activeSession?.trueCourseDeg ?: inputs.unassignedMotion.trueCourseDeg
-        val assumedLat = activeSession?.assumedLatDeg
-            ?: if (prefs.drLatDeg == 0.0 && prefs.drLonDeg == 0.0 && phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
-        val assumedLon = activeSession?.assumedLonDeg
-            ?: if (prefs.drLatDeg == 0.0 && prefs.drLonDeg == 0.0 && phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
+        val motion = SextantAutomation.resolveVesselMotion(
+            phoneLoc = phoneLoc,
+            manualRunning = activeSession?.runningFix ?: inputs.unassignedMotion.runningFix,
+            manualSpeedKnots = activeSession?.speedKnots ?: inputs.unassignedMotion.speedKnots,
+            manualCourseDeg = activeSession?.trueCourseDeg ?: inputs.unassignedMotion.trueCourseDeg
+        )
+        val runningFix = motion.runningFix
+        val speedKnots = motion.speedKnots
+        val trueCourseDeg = motion.trueCourseDeg
+        val assumed = SextantAutomation.resolveAssumedPosition(
+            phoneLoc = phoneLoc,
+            typedLatDeg = activeSession?.assumedLatDeg ?: prefs.drLatDeg,
+            typedLonDeg = activeSession?.assumedLonDeg ?: prefs.drLonDeg,
+            typedPositionSet = phoneLoc.available ||
+                (activeSession != null && !SextantAutomation.isLegacySanFranciscoDefault(
+                    activeSession.assumedLatDeg,
+                    activeSession.assumedLonDeg
+                )) ||
+                prefs.assumedPositionSet
+        )
+        val assumedLat = assumed?.latDeg ?: 0.0
+        val assumedLon = assumed?.lonDeg ?: 0.0
 
         val includedSights = sightsInFix.filter { it.includedInFix }
-        val solution = if (includedSights.isEmpty()) {
+        val solution = if (includedSights.isEmpty() || assumed == null) {
             null
         } else {
             CelestialFixSolver.solveFix(
@@ -596,7 +661,7 @@ class SextantViewModel(
             )
         }
 
-        val threeBodySolution = if (includedSights.size >= 3) {
+        val threeBodySolution = if (includedSights.size >= 3 && assumed != null) {
             CelestialFixSolver.solveThreeBodyFix(
                 sights = includedSights,
                 assumedLatDeg = assumedLat,
@@ -642,10 +707,78 @@ class SextantViewModel(
         // Tick the UTC clock 5 times a second so time reads crisp and live.
         viewModelScope.launch {
             while (true) {
-                _utcEpochMs.value = System.currentTimeMillis()
+                _utcEpochMs.value = nowUtcMs()
+                val tel = sensorEngine.telemetry.value
+                sensorEngine.setDampingTau(
+                    SextantAutomation.dampingTauFromMotion(
+                        isSlewing = tel.isSlewing,
+                        accelNormMps2 = tel.accelNormMps2,
+                        gyroNormRadPerSec = tel.gyroNormRadPerSec
+                    )
+                )
                 delay(200L)
             }
         }
+        // Signed-in sessions sync any leftover local logbook in the background.
+        if (!isOfflineMode) {
+            viewModelScope.launch {
+                syncOfflineDataToCloud(silent = true)
+            }
+        }
+    }
+
+    private fun correctedFromSystem(systemMs: Long): Long {
+        val loc = locationTracker.locationState.value
+        val clock = SextantAutomation.resolveClockCorrection(loc, settings.value.manualClockErrorSec)
+        return SextantAutomation.applyClockCorrection(systemMs, clock.correctionMs)
+    }
+
+    private fun nowUtcMs(): Long {
+        val loc = locationTracker.locationState.value
+        val clock = SextantAutomation.resolveClockCorrection(loc, settings.value.manualClockErrorSec)
+        return SextantAutomation.applyClockCorrection(System.currentTimeMillis(), clock.correctionMs)
+    }
+
+    private fun requireAssumedPosition(): SextantAutomation.AssumedPosition? {
+        val prefs = settings.value
+        val loc = locationTracker.locationState.value
+        val assumed = SextantAutomation.resolveAssumedPosition(
+            phoneLoc = loc,
+            typedLatDeg = prefs.drLatDeg,
+            typedLonDeg = prefs.drLonDeg,
+            typedPositionSet = prefs.assumedPositionSet
+        )
+        if (assumed == null) {
+            _statusBanner.value = "Set an assumed position on Calibrate, or wait for GPS, before reducing a sight."
+            DiagnosticLogger.logFallback("assumed_position", "No GPS and no typed assumed position")
+        }
+        return assumed
+    }
+
+    private fun limbDiagnosticExtra(): Map<String, Any?> {
+        val lock = _opticalLockState.value
+        return mapOf(
+            "chosenLimb" to (lock.chosenLimb ?: "NONE"),
+            "limbDetected" to lock.limbDetected,
+            "edgeContrast" to lock.edgeContrast,
+            "edgeResidualPx" to lock.edgeResidualPx,
+            "diskRadiusPx" to lock.diskRadiusPx,
+            "expectedSdPx" to lock.expectedSdPx,
+            "limbRejectReason" to lock.limbRejectReason
+        )
+    }
+
+    private fun liveStillnessConfig(): StillnessGateConfig {
+        val tel = sensorEngine.telemetry.value
+        val profile = SextantAutomation.selectSeaState(tel.accelNormMps2, tel.gyroNormRadPerSec)
+        return StillnessGateConfig(
+            burstSampleCount = profile.burstSampleCount,
+            accelThresholdMps2 = profile.accelThresholdMps2,
+            gyroThresholdRadPerSec = profile.gyroThresholdRadPerSec,
+            minQuietSamples = 5,
+            abaWindowSec = profile.minAbaWindowSec,
+            burstDurationMs = profile.burstDurationMs
+        )
     }
 
     fun startHardwareSensors() {
@@ -725,19 +858,16 @@ class SextantViewModel(
     fun selectBody(body: CelestialBody) {
         _autoSelectClosest.value = false
         _selectedBody.value = body
-        if (!body.hasDiskLimb) {
-            _selectedLimb.value = ObservedLimb.CENTER
-        } else if (_selectedLimb.value == ObservedLimb.CENTER) {
-            _selectedLimb.value = ObservedLimb.LOWER
-        }
+        _selectedLimb.value = ObservedLimb.CENTER
     }
 
     fun selectLimb(limb: ObservedLimb) {
-        _selectedLimb.value = limb
+        // Camera sights always reduce the Optical Lock centroid as CENTER.
+        _selectedLimb.value = ObservedLimb.CENTER
     }
 
     fun setMicrometerTrim(trimDeg: Double) {
-        _micrometerTrimDeg.value = trimDeg.coerceIn(-45.0, 45.0)
+        _micrometerTrimDeg.value = 0.0
     }
 
     fun updateAlmanacStandard(standard: AlmanacStandard) {
@@ -754,9 +884,7 @@ class SextantViewModel(
     }
 
     fun toggleNightVision() {
-        viewModelScope.launch {
-            preferencesRepository.updateSettings { it.copy(nightVisionRed = !it.nightVisionRed) }
-        }
+        // Night mode follows sun altitude automatically.
     }
 
     fun updateCalibration(transform: (SextantSettings) -> SextantSettings) {
@@ -821,7 +949,8 @@ class SextantViewModel(
                 preferencesRepository.updateSettings {
                     it.copy(
                         drLatDeg = assumedLatDeg.coerceIn(-90.0, 90.0),
-                        drLonDeg = assumedLonDeg.coerceIn(-180.0, 180.0)
+                        drLonDeg = assumedLonDeg.coerceIn(-180.0, 180.0),
+                        assumedPositionSet = true
                     )
                 }
             }
@@ -863,7 +992,8 @@ class SextantViewModel(
                 preferencesRepository.updateSettings {
                     it.copy(
                         drLatDeg = assumedLatDeg.coerceIn(-90.0, 90.0),
-                        drLonDeg = assumedLonDeg.coerceIn(-180.0, 180.0)
+                        drLonDeg = assumedLonDeg.coerceIn(-180.0, 180.0),
+                        assumedPositionSet = true
                     )
                 }
             }
@@ -938,11 +1068,19 @@ class SextantViewModel(
     fun recordAlignPoint(
         body: CelestialBody,
         limb: ObservedLimb,
-        mode: AlignMode,
-        keepTilt: Boolean
+        mode: AlignMode = AlignMode.THREE_BODY,
+        keepTilt: Boolean = true
     ) {
         if (_burstCapture.value.capturing) return
-        val effectiveLimb = if (body.hasDiskLimb) limb else ObservedLimb.CENTER
+        if (requireAssumedPosition() == null) return
+        val resolvedAlignLimb = SextantAutomation.cameraLimbFromLock(body, _opticalLockState.value.chosenLimb)
+        if (body.hasDiskLimb && resolvedAlignLimb == null) {
+            val msg = SextantAutomation.limbRejectMessage(body.id, _opticalLockState.value.limbRejectReason)
+            _statusBanner.value = msg
+            DiagnosticLogger.logFallback("limb_edge", msg)
+            return
+        }
+        val effectiveLimb = resolvedAlignLimb ?: ObservedLimb.CENTER
         selectBody(body)
         selectLimb(effectiveLimb)
 
@@ -950,17 +1088,17 @@ class SextantViewModel(
             val prefs = settings.value
             val phoneLoc = locationTracker.locationState.value
             val limbTag = if (body.hasDiskLimb) " (${effectiveLimb.label(prefs.almanacStandard)})" else ""
-            val currentPoints = if (_threeStarAlignPoints.value.size >= mode.count) {
-                emptyList()
-            } else {
-                _threeStarAlignPoints.value
+            val prior = _threeStarAlignPoints.value
+            val currentPoints = if (prior.size >= 3) emptyList() else prior
+            val nextCount = currentPoints.size + 1
+            val autoMode = when (nextCount) {
+                1 -> AlignMode.ONE_BODY
+                2 -> AlignMode.TWO_BODY
+                else -> AlignMode.THREE_BODY
             }
-            val nextIdx = currentPoints.size + 1
-            val labelPrefix = if (mode == AlignMode.ONE_BODY) {
-                if (keepTilt) "Trim IE" else "Align"
-            } else {
-                "Align $nextIdx/${mode.count}"
-            }
+            val autoKeepTilt = autoMode != AlignMode.THREE_BODY
+            val nextIdx = nextCount
+            val labelPrefix = "Align $nextIdx"
 
             try {
                 val sample = sampleAlignObservation(
@@ -978,14 +1116,14 @@ class SextantViewModel(
                 }
                 val lockTag = if (sample.usedOpticalFrames >= 4) " [Locked]" else ""
 
-                when (mode) {
+                when (autoMode) {
                     AlignMode.ONE_BODY -> {
                         val sol = ThreeStarAlignSolver.solveOneBody(
                             obs = newObs,
                             existingIeArcMin = prefs.indexErrorArcMin,
                             existingTiltNorthArcMin = prefs.tiltNorthArcMin,
                             existingTiltEastArcMin = prefs.tiltEastArcMin,
-                            keepTilt = keepTilt
+                            keepTilt = autoKeepTilt
                         )
                         _micrometerTrimDeg.value = 0.0
                         _threeStarAlignPoints.value = listOf(newObs)
@@ -1041,7 +1179,7 @@ class SextantViewModel(
                             existingIeArcMin = prefs.indexErrorArcMin,
                             existingTiltNorthArcMin = prefs.tiltNorthArcMin,
                             existingTiltEastArcMin = prefs.tiltEastArcMin,
-                            keepTilt = keepTilt
+                            keepTilt = autoKeepTilt
                         )
                         _lastTwoBodySolution.value = sol
                         _micrometerTrimDeg.value = 0.0
@@ -1197,12 +1335,16 @@ class SextantViewModel(
             }
         }
 
-        val midEpoch = (startEpoch + System.currentTimeMillis()) / 2L
+        val midEpoch = correctedFromSystem((startEpoch + System.currentTimeMillis()) / 2L)
+        // Align observation time uses the same chronometer correction as sights.
         val measuredHsDeg = trimmedMean(altSamples)
         val measuredUnbiasedAzDeg = trimmedCircularMeanDeg(azDegSamples)
 
-        val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
-        val refLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
+        val assumedNow = SextantAutomation.resolveAssumedPosition(
+            phoneLoc, prefs.drLatDeg, prefs.drLonDeg, prefs.assumedPositionSet
+        ) ?: error("Assumed position required before alignment")
+        val refLat = assumedNow.latDeg
+        val refLon = assumedNow.lonDeg
 
         val ephemeris = AlmanacEngine.computeEphemeris(body, midEpoch, prefs.almanacStandard)
         val (_, trueHcDeg, trueZnDeg) = CelestialFixSolver.computeHcAndZn(
@@ -1215,10 +1357,10 @@ class SextantViewModel(
             hcDeg = trueHcDeg,
             ephemeris = ephemeris,
             standard = prefs.almanacStandard,
-            temperatureCelsius = prefs.temperatureCelsius,
-            pressureHpa = prefs.pressureHpa,
+            temperatureCelsius = SextantAutomation.STANDARD_TEMP_C,
+            pressureHpa = SextantAutomation.STANDARD_PRESSURE_HPA,
             observerLatDeg = refLat,
-            observerElevationMeters = prefs.observerElevationMeters
+            observerElevationMeters = SextantAutomation.observerElevationMeters(locationTracker.locationState.value)
         )
         val residualIeArcMin = AlmanacEngine.solveIndexErrorForKnownTarget(
             measuredHsDeg = measuredHsDeg,
@@ -1228,10 +1370,10 @@ class SextantViewModel(
             standard = prefs.almanacStandard,
             heightOfEyeMeters = 0.0,
             artificialHorizon = true,
-            temperatureCelsius = prefs.temperatureCelsius,
-            pressureHpa = prefs.pressureHpa,
+            temperatureCelsius = SextantAutomation.STANDARD_TEMP_C,
+            pressureHpa = SextantAutomation.STANDARD_PRESSURE_HPA,
             observerLatDeg = refLat,
-            observerElevationMeters = prefs.observerElevationMeters
+            observerElevationMeters = SextantAutomation.observerElevationMeters(locationTracker.locationState.value)
         )
 
         return SampledAlignResult(
@@ -1274,8 +1416,11 @@ class SextantViewModel(
         val body = _selectedBody.value
         val nowMs = System.currentTimeMillis()
         val phoneLoc = locationTracker.locationState.value
-        val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
-        val refLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
+        val assumedNow = SextantAutomation.resolveAssumedPosition(
+            phoneLoc, prefs.drLatDeg, prefs.drLonDeg, prefs.assumedPositionSet
+        ) ?: return
+        val refLat = assumedNow.latDeg
+        val refLon = assumedNow.lonDeg
         val eph = AlmanacEngine.computeEphemeris(body, nowMs, prefs.almanacStandard)
         val (_, _, trueZnDeg) = CelestialFixSolver.computeHcAndZn(
             latDeg = refLat,
@@ -1378,16 +1523,13 @@ class SextantViewModel(
      * you press Shoot is the one that gets sighted.
      */
     fun toggleAutoSelectClosest() {
+        enableClosestProposal()
+    }
+
+    fun enableClosestProposal() {
         if (_burstCapture.value.capturing) return
-        val next = !_autoSelectClosest.value
-        _autoSelectClosest.value = next
-        val actionLabel = "Shoot"
-        _statusBanner.value = if (next) {
-            "Closest mode ON — aim a body inside the ring and tap $actionLabel. The nearest star at that moment will be sighted."
-        } else {
-            val std = settings.value.almanacStandard
-            "Closest mode OFF — target set to ${_selectedBody.value.displayName(std)}."
-        }
+        _autoSelectClosest.value = true
+        _statusBanner.value = "Nearest body in the reticle will be sighted. Pick a body to override."
     }
 
     /**
@@ -1401,10 +1543,11 @@ class SextantViewModel(
         ringRadiusDeg: Double? = null
     ) {
         if (_burstCapture.value.capturing) return
+        if (requireAssumedPosition() == null) return
         val prefs = settings.value
 
-        // If mid-way through an A–B / A–B–A flip bracket, keep locked to Shot A's target/unidentified flag.
-        if (prefs.abaCaptureEnabled && _abaState.value.inProgress) {
+        // Capture is always 3-point A–B–A. Keep Shot A's target if a bracket is underway.
+        if (_abaState.value.inProgress) {
             val lockedIsUnid = _abaState.value.isUnidentified
             val lockedBody = if (lockedIsUnid) null else _abaState.value.lockedBodyId?.let { AlmanacEngine.bodyById(it) }
             if (lockedIsUnid) {
@@ -1437,11 +1580,7 @@ class SextantViewModel(
             }
         }
 
-        if (prefs.abaCaptureEnabled) {
-            captureAbaStep(overrideBody = targetBody, isUnidentified = isUnidentified)
-        } else {
-            captureDampedSight(overrideBody = targetBody, isUnidentified = isUnidentified)
-        }
+        captureAbaStep(overrideBody = targetBody, isUnidentified = isUnidentified)
     }
 
     /**
@@ -1457,14 +1596,16 @@ class SextantViewModel(
         isUnidentified: Boolean = false
     ) {
         if (_burstCapture.value.capturing) return
+        if (requireAssumedPosition() == null) return
         val prefs = settings.value
         val curAba = _abaState.value
-        val nowMs = System.currentTimeMillis()
+        val nowMs = nowUtcMs()
+        val configPreview = liveStillnessConfig()
 
         // If an in-progress bracket expired past the configured window, restart cleanly at Shot A.
         val windowExpired = curAba.inProgress &&
             curAba.startedAtEpochMs > 0L &&
-            (nowMs - curAba.startedAtEpochMs) > prefs.abaWindowSec * 1000L
+            (nowMs - curAba.startedAtEpochMs) > configPreview.abaWindowSec * 1000L
         val effectiveAba = if (windowExpired) {
             AbaSequenceUiState(recentDeltaFlipHistoryArcMin = curAba.recentDeltaFlipHistoryArcMin)
         } else {
@@ -1472,7 +1613,7 @@ class SextantViewModel(
         }
         if (windowExpired) {
             _abaState.value = effectiveAba
-            _statusBanner.value = "Previous A–B–A exceeded ${prefs.abaWindowSec}s window — restarting at Shot A."
+            _statusBanner.value = "Previous A–B–A exceeded ${configPreview.abaWindowSec}s window — restarting at Shot A."
         }
 
         val step = effectiveAba.nextStep
@@ -1487,21 +1628,33 @@ class SextantViewModel(
             effectiveAba.lockedBodyId?.takeIf { !stepIsUnidentified }?.let { AlmanacEngine.bodyById(it) }
                 ?: overrideBody ?: _selectedBody.value
         }
-        val lockedLimb = if (stepIsUnidentified) {
+        val resolvedLimb = if (stepIsUnidentified || !lockedBody.hasDiskLimb) {
             ObservedLimb.CENTER
-        } else if (step == AbaStep.SHOT_A) {
-            if (lockedBody.hasDiskLimb) _selectedLimb.value else ObservedLimb.CENTER
         } else {
-            if (lockedBody.hasDiskLimb) (effectiveAba.lockedLimb ?: _selectedLimb.value) else ObservedLimb.CENTER
+            SextantAutomation.cameraLimbFromLock(lockedBody, _opticalLockState.value.chosenLimb)
         }
-        val config = StillnessGateConfig(
-            burstSampleCount = prefs.burstSampleCount,
-            accelThresholdMps2 = prefs.stillnessAccelThresholdMps2,
-            gyroThresholdRadPerSec = prefs.stillnessGyroThresholdRadPerSec,
-            minQuietSamples = 5,
-            abaWindowSec = prefs.abaWindowSec,
-            burstDurationMs = prefs.burstDurationMs
-        )
+        if (!stepIsUnidentified && lockedBody.hasDiskLimb && resolvedLimb == null) {
+            val msg = SextantAutomation.limbRejectMessage(lockedBody.id, _opticalLockState.value.limbRejectReason)
+            _abaState.value = effectiveAba.copy(lastRejectionMessage = msg)
+            _statusBanner.value = msg
+            DiagnosticLogger.logFallback("limb_edge", msg)
+            return
+        }
+        if (step != AbaStep.SHOT_A && effectiveAba.lockedLimb != null && resolvedLimb != null &&
+            lockedBody.hasDiskLimb && resolvedLimb != effectiveAba.lockedLimb
+        ) {
+            val msg = "A–B–A limb changed: keep the same ${effectiveAba.lockedLimb.code} limb"
+            _abaState.value = effectiveAba.copy(lastRejectionMessage = msg)
+            _statusBanner.value = msg
+            DiagnosticLogger.logFallback("limb_edge", msg)
+            return
+        }
+        val lockedLimb = if (step != AbaStep.SHOT_A && effectiveAba.lockedLimb != null) {
+            effectiveAba.lockedLimb
+        } else {
+            resolvedLimb ?: ObservedLimb.CENTER
+        }
+        val config = liveStillnessConfig()
 
         // Check optical-axis roll alignment before starting the burst (scaled for high altitudes).
         val telemetryNow = sensorEngine.telemetry.value
@@ -1528,11 +1681,7 @@ class SextantViewModel(
         val targetFixLabel = activeFix.activeSession?.name ?: "Default Fix"
         val bodyIdToSave = if (stepIsUnidentified) UNIDENTIFIED_BODY_ID else lockedBody.id
         val bodyLabel = if (stepIsUnidentified) UNIDENTIFIED_BODY_NAME else lockedBody.displayName(prefs.almanacStandard)
-        val activeTargetPoints = if (step == AbaStep.SHOT_A) {
-            if (prefs.abaFlipPoints == 2) 2 else 3
-        } else {
-            if (effectiveAba.targetPoints == 2) 2 else 3
-        }
+        val activeTargetPoints = 3
 
         viewModelScope.launch {
             _abaState.value = effectiveAba.copy(lastRejectionMessage = null)
@@ -1550,7 +1699,15 @@ class SextantViewModel(
                     labelPrefix = "${step.shortLabel}: $bodyLabel",
                     readingCount = totalReadings
                 )
-                val midUtcEpochMs = (startEpoch + System.currentTimeMillis()) / 2L
+                val midUtcEpochMs = correctedFromSystem((startEpoch + System.currentTimeMillis()) / 2L)
+                val clock = SextantAutomation.resolveClockCorrection(
+                    locationTracker.locationState.value,
+                    prefs.manualClockErrorSec
+                )
+                DiagnosticLogger.logEvent(
+                    "clock_correction",
+                    "source=${clock.source} correctionMs=${clock.correctionMs} sightUtc=$midUtcEpochMs"
+                )
                 DiagnosticLogger.logBurst(
                     label = "${step.shortLabel}: $bodyLabel",
                     samples = burstCaptureUseCase.lastBurstSamples,
@@ -1562,10 +1719,23 @@ class SextantViewModel(
 
                 if (!eval.passed) {
                     val reason = eval.failureReason ?: "Stillness gate failed — hold steady and re-shoot ${step.shortLabel}."
-                    DiagnosticLogger.logFallback("stillness_gate", reason)
+                    DiagnosticLogger.logFallback(
+                        if (reason.contains("limb", ignoreCase = true)) "limb_edge" else "stillness_gate",
+                        reason
+                    )
                     _abaState.value = _abaState.value.copy(lastRejectionMessage = reason)
                     _statusBanner.value = "Re-shoot ${step.shortLabel}: $reason"
                     return@launch
+                }
+                if (!stepIsUnidentified && lockedBody.hasDiskLimb) {
+                    val afterLimb = SextantAutomation.cameraLimbFromLock(lockedBody, _opticalLockState.value.chosenLimb)
+                    if (afterLimb == null || afterLimb != lockedLimb) {
+                        val msg = SextantAutomation.limbRejectMessage(lockedBody.id, _opticalLockState.value.limbRejectReason)
+                        DiagnosticLogger.logFallback("limb_edge", msg)
+                        _abaState.value = _abaState.value.copy(lastRejectionMessage = msg)
+                        _statusBanner.value = "Re-shoot ${step.shortLabel}: $msg"
+                        return@launch
+                    }
                 }
 
                 val shot = AbaShotResult(
@@ -1623,12 +1793,15 @@ class SextantViewModel(
                             val abReduction = LifeboatAccuracyMath.reduceAbSequence(
                                 shotA = shotA,
                                 shotB = shot,
-                                windowSec = prefs.abaWindowSec,
+                                windowSec = liveStillnessConfig().abaWindowSec,
                                 recentDeltaFlipArcMinHistory = effectiveAba.recentDeltaFlipHistoryArcMin
                             )
                             val phoneLoc = locationTracker.locationState.value
-                            val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
-                            val refLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
+                            val assumedNow = SextantAutomation.resolveAssumedPosition(
+                                phoneLoc, prefs.drLatDeg, prefs.drLonDeg, prefs.assumedPositionSet
+                            ) ?: return@launch
+                            val refLat = assumedNow.latDeg
+                            val refLon = assumedNow.lonDeg
                             val record = if (stepIsUnidentified) {
                                 val avgAz = BackCameraOrientationMath.normalizeAzimuth(
                                     trimmedCircularMeanDeg(listOf(shotA.azimuthDeg, shot.azimuthDeg), trimFraction = 0.0) +
@@ -1691,10 +1864,10 @@ class SextantViewModel(
                                     indexErrorArcMin = prefs.effectiveIndexErrorArcMin(calcZnDeg),
                                     heightOfEyeMeters = 0.0,
                                     artificialHorizon = true,
-                                    temperatureCelsius = prefs.temperatureCelsius,
-                                    pressureHpa = prefs.pressureHpa,
+                                    temperatureCelsius = SextantAutomation.STANDARD_TEMP_C,
+                                    pressureHpa = SextantAutomation.STANDARD_PRESSURE_HPA,
                                     observerLatDeg = refLat,
-                                    observerElevationMeters = prefs.observerElevationMeters
+                                    observerElevationMeters = SextantAutomation.observerElevationMeters(locationTracker.locationState.value)
                                 )
                                 val autoNote = String.format(
                                     Locale.US,
@@ -1754,10 +1927,10 @@ class SextantViewModel(
                                     indexErrorArcMin = prefs.effectiveIndexErrorArcMin(record.azimuthDeg),
                                     heightOfEyeMeters = 0.0,
                                     artificialHorizon = true,
-                                    temperatureCelsius = prefs.temperatureCelsius,
-                                    pressureHpa = prefs.pressureHpa,
+                                    temperatureCelsius = SextantAutomation.STANDARD_TEMP_C,
+                                    pressureHpa = SextantAutomation.STANDARD_PRESSURE_HPA,
                                     observerLatDeg = refLat,
-                                    observerElevationMeters = prefs.observerElevationMeters
+                                    observerElevationMeters = SextantAutomation.observerElevationMeters(locationTracker.locationState.value)
                                 ),
                                 hcDeg = hcAb,
                                 znDeg = record.azimuthDeg,
@@ -1836,8 +2009,11 @@ class SextantViewModel(
                             recentDeltaFlipArcMinHistory = effectiveAba.recentDeltaFlipHistoryArcMin
                         )
                         val phoneLoc = locationTracker.locationState.value
-                        val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
-                        val refLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
+                        val assumedNow = SextantAutomation.resolveAssumedPosition(
+                            phoneLoc, prefs.drLatDeg, prefs.drLonDeg, prefs.assumedPositionSet
+                        ) ?: return@launch
+                        val refLat = assumedNow.latDeg
+                        val refLon = assumedNow.lonDeg
                         val record = if (stepIsUnidentified) {
                             val avgAz = BackCameraOrientationMath.normalizeAzimuth(
                                 trimmedCircularMeanDeg(
@@ -1903,10 +2079,10 @@ class SextantViewModel(
                                 indexErrorArcMin = prefs.effectiveIndexErrorArcMin(calcZnDeg),
                                 heightOfEyeMeters = 0.0,
                                 artificialHorizon = true,
-                                temperatureCelsius = prefs.temperatureCelsius,
-                                pressureHpa = prefs.pressureHpa,
+                                temperatureCelsius = SextantAutomation.STANDARD_TEMP_C,
+                                pressureHpa = SextantAutomation.STANDARD_PRESSURE_HPA,
                                 observerLatDeg = refLat,
-                                observerElevationMeters = prefs.observerElevationMeters
+                                observerElevationMeters = SextantAutomation.observerElevationMeters(locationTracker.locationState.value)
                             )
                             val autoNote = String.format(
                                 Locale.US,
@@ -1968,10 +2144,10 @@ class SextantViewModel(
                                 indexErrorArcMin = prefs.effectiveIndexErrorArcMin(record.azimuthDeg),
                                 heightOfEyeMeters = 0.0,
                                 artificialHorizon = true,
-                                temperatureCelsius = prefs.temperatureCelsius,
-                                pressureHpa = prefs.pressureHpa,
+                                temperatureCelsius = SextantAutomation.STANDARD_TEMP_C,
+                                pressureHpa = SextantAutomation.STANDARD_PRESSURE_HPA,
                                 observerLatDeg = refLat,
-                                observerElevationMeters = prefs.observerElevationMeters
+                                observerElevationMeters = SextantAutomation.observerElevationMeters(locationTracker.locationState.value)
                             ),
                             hcDeg = hcAba,
                             znDeg = record.azimuthDeg,
@@ -1979,7 +2155,7 @@ class SextantViewModel(
                             gpsAvailable = phoneLoc.available,
                             burstSamples = burstCaptureUseCase.lastBurstSamples,
                             stillness = config,
-                            extra = mapOf(
+                            extra = limbDiagnosticExtra() + mapOf(
                                 "abaPoints" to 3,
                                 "shotA" to shotA.thetaDeg,
                                 "shotB" to shotB.thetaDeg,
@@ -2193,8 +2369,11 @@ class SextantViewModel(
 
                     val midEpoch = (readingStartMs + System.currentTimeMillis()) / 2L
                     val phoneLoc = locationTracker.locationState.value
-                    val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
-                    val refLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
+                    val assumedNow = SextantAutomation.resolveAssumedPosition(
+                        phoneLoc, prefs.drLatDeg, prefs.drLonDeg, prefs.assumedPositionSet
+                    ) ?: return@launch
+                    val refLat = assumedNow.latDeg
+                    val refLon = assumedNow.lonDeg
 
                     readings += PendingSightSample(
                         bodyId = lockedBody.id,
@@ -2247,10 +2426,10 @@ class SextantViewModel(
                     indexErrorArcMin = prefs.effectiveIndexErrorArcMin(record.azimuthDeg),
                     heightOfEyeMeters = 0.0,
                     artificialHorizon = true,
-                    temperatureCelsius = prefs.temperatureCelsius,
-                    pressureHpa = prefs.pressureHpa,
+                    temperatureCelsius = SextantAutomation.STANDARD_TEMP_C,
+                    pressureHpa = SextantAutomation.STANDARD_PRESSURE_HPA,
                     observerLatDeg = avg.refLat,
-                    observerElevationMeters = prefs.observerElevationMeters
+                    observerElevationMeters = SextantAutomation.observerElevationMeters(locationTracker.locationState.value)
                 )
                 val autoHc = if (isUnidentified) null else DiagnosticSightLog.hcZn(
                     avg.refLat, avg.refLon, record.ghaDeg, record.decDeg
@@ -2322,12 +2501,18 @@ class SextantViewModel(
     ) {
         viewModelScope.launch {
             val offsetMs = (minutesAgo.coerceIn(0.0, 1440.0) * 60_000.0).toLong()
-            val sightEpochMs = (System.currentTimeMillis() - offsetMs).coerceAtLeast(1_000L)
+            val sightEpochMs = (nowUtcMs() - offsetMs).coerceAtLeast(1_000L)
             val prefs = settings.value
             val effectiveLimb = if (body.hasDiskLimb) limb else ObservedLimb.CENTER
             val phoneLoc = locationTracker.locationState.value
-            val refLat = if (phoneLoc.available) phoneLoc.latitude else prefs.drLatDeg
-            val refLon = if (phoneLoc.available) phoneLoc.longitude else prefs.drLonDeg
+            val assumedNow = requireAssumedPosition() ?: return@launch
+            val refLat = assumedNow.latDeg
+            val refLon = assumedNow.lonDeg
+            val clock = SextantAutomation.resolveClockCorrection(phoneLoc, prefs.manualClockErrorSec)
+            DiagnosticLogger.logEvent(
+                "clock_correction",
+                "source=${clock.source} correctionMs=${clock.correctionMs} manualSightUtc=$sightEpochMs"
+            )
             val ephemeris = AlmanacEngine.computeEphemeris(body, sightEpochMs, prefs.almanacStandard)
             // Always use calculated Zn rather than the magnetometer or manual bearing.
             val (_, _, calcZnDeg) = CelestialFixSolver.computeHcAndZn(
@@ -2344,10 +2529,10 @@ class SextantViewModel(
                 indexErrorArcMin = 0.0,
                 heightOfEyeMeters = 0.0,
                 artificialHorizon = true,
-                temperatureCelsius = prefs.temperatureCelsius,
-                pressureHpa = prefs.pressureHpa,
+                temperatureCelsius = SextantAutomation.STANDARD_TEMP_C,
+                pressureHpa = SextantAutomation.STANDARD_PRESSURE_HPA,
                 observerLatDeg = refLat,
-                observerElevationMeters = prefs.observerElevationMeters
+                observerElevationMeters = SextantAutomation.observerElevationMeters(phoneLoc)
             )
             val activeFix = activeFixState.value
             val record = SightRecord(
@@ -2424,8 +2609,11 @@ class SextantViewModel(
                 epochMs = sight.observedAtEpochMs,
                 standard = standard
             )
-            val refLat = if (sight.phoneLocationAvailable) sight.phoneLat else prefs.drLatDeg
-            val refLon = if (sight.phoneLocationAvailable) sight.phoneLon else prefs.drLonDeg
+            val assumedNow = SextantAutomation.resolveAssumedPosition(
+                locationTracker.locationState.value, prefs.drLatDeg, prefs.drLonDeg, prefs.assumedPositionSet
+            )
+            val refLat = if (sight.phoneLocationAvailable) sight.phoneLat else assumedNow?.latDeg ?: return@launch
+            val refLon = if (sight.phoneLocationAvailable) sight.phoneLon else assumedNow?.lonDeg ?: return@launch
             val (_, _, calcZnDeg) = CelestialFixSolver.computeHcAndZn(
                 latDeg = refLat,
                 lonDeg = refLon,
@@ -2445,10 +2633,10 @@ class SextantViewModel(
                 indexErrorArcMin = ieArcMin,
                 heightOfEyeMeters = 0.0,
                 artificialHorizon = true,
-                temperatureCelsius = prefs.temperatureCelsius,
-                pressureHpa = prefs.pressureHpa,
+                temperatureCelsius = SextantAutomation.STANDARD_TEMP_C,
+                pressureHpa = SextantAutomation.STANDARD_PRESSURE_HPA,
                 observerLatDeg = refLat,
-                observerElevationMeters = prefs.observerElevationMeters
+                observerElevationMeters = SextantAutomation.observerElevationMeters(locationTracker.locationState.value)
             )
             val displayName = newBody.displayName(standard)
             val cleanedNotes = if (wasUnidentified) {
@@ -2494,8 +2682,11 @@ class SextantViewModel(
             val prefs = settings.value
             val wasUnidentified = sight.bodyId.equals(UNIDENTIFIED_BODY_ID, ignoreCase = true)
             val standard = AlmanacStandard.fromCode(sight.almanacStandard)
-            val refLat = if (sight.phoneLocationAvailable) sight.phoneLat else prefs.drLatDeg
-            val refLon = if (sight.phoneLocationAvailable) sight.phoneLon else prefs.drLonDeg
+            val assumedNow = SextantAutomation.resolveAssumedPosition(
+                locationTracker.locationState.value, prefs.drLatDeg, prefs.drLonDeg, prefs.assumedPositionSet
+            )
+            val refLat = if (sight.phoneLocationAvailable) sight.phoneLat else assumedNow?.latDeg ?: return@launch
+            val refLon = if (sight.phoneLocationAvailable) sight.phoneLon else assumedNow?.lonDeg ?: return@launch
             val (_, _, calcZnDeg) = CelestialFixSolver.computeHcAndZn(
                 latDeg = refLat,
                 lonDeg = refLon,
@@ -2538,10 +2729,10 @@ class SextantViewModel(
                 indexErrorArcMin = ieArcMin,
                 heightOfEyeMeters = 0.0,
                 artificialHorizon = true,
-                temperatureCelsius = prefs.temperatureCelsius,
-                pressureHpa = prefs.pressureHpa,
+                temperatureCelsius = SextantAutomation.STANDARD_TEMP_C,
+                pressureHpa = SextantAutomation.STANDARD_PRESSURE_HPA,
                 observerLatDeg = refLat,
-                observerElevationMeters = prefs.observerElevationMeters
+                observerElevationMeters = SextantAutomation.observerElevationMeters(locationTracker.locationState.value)
             )
             val cleanedNotes = if (wasUnidentified) {
                 sight.notes.removePrefix("NEEDS ID • ").removePrefix("NEEDS ID").trim()

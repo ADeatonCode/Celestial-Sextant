@@ -6,6 +6,7 @@ import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -242,6 +243,60 @@ object AlmanacEngine {
     ): Double {
         val haRad = apparentAltDeg.coerceIn(0.0, 90.0) * DEG_TO_RAD
         return 0.2724 * hpDeg * (1.0 + sin(haRad) / 230.0)
+    }
+
+    data class MoonIllumination(
+        val illuminatedFraction: Double,
+        val brightLimbPositionAngleDeg: Double,
+        val litVerticalLimb: ObservedLimb?
+    )
+
+    /**
+     * Moon phase and which horizon limb is lit. [litVerticalLimb] is LOWER or UPPER
+     * when the bright limb faces mostly down or up; otherwise null.
+     */
+    fun moonIllumination(
+        epochMs: Long,
+        observerLatDeg: Double,
+        observerLonDeg: Double
+    ): MoonIllumination {
+        val moon = computeInstantCoords(bodyById("MOON"), epochMs)
+        val sun = computeInstantCoords(bodyById("SUN"), epochMs)
+        val (_, moonHc, moonZn) = com.example.navigation.CelestialFixSolver.computeHcAndZn(
+            observerLatDeg, observerLonDeg, moon.ghaDeg, moon.decDeg
+        )
+        val (_, sunHc, sunZn) = com.example.navigation.CelestialFixSolver.computeHcAndZn(
+            observerLatDeg, observerLonDeg, sun.ghaDeg, sun.decDeg
+        )
+        val dGha = normalizeSignedDelta(sun.ghaDeg - moon.ghaDeg)
+        val cosElong = (
+            sin(moon.decDeg * DEG_TO_RAD) * sin(sun.decDeg * DEG_TO_RAD) +
+                cos(moon.decDeg * DEG_TO_RAD) * cos(sun.decDeg * DEG_TO_RAD) * cos(dGha * DEG_TO_RAD)
+            ).coerceIn(-1.0, 1.0)
+        val illuminated = ((1.0 + cosElong) / 2.0).coerceIn(0.0, 1.0)
+
+        val moonRa = normalizeDegrees(moon.ghaAriesDeg - moon.ghaDeg)
+        val sunRa = normalizeDegrees(sun.ghaAriesDeg - sun.ghaDeg)
+        val dRa = normalizeSignedDelta(sunRa - moonRa) * DEG_TO_RAD
+        val moonDec = moon.decDeg * DEG_TO_RAD
+        val sunDec = sun.decDeg * DEG_TO_RAD
+        val pa = atan2(
+            cos(sunDec) * sin(dRa),
+            sin(sunDec) * cos(moonDec) - cos(sunDec) * sin(moonDec) * cos(dRa)
+        ) * RAD_TO_DEG
+
+        val dAlt = sunHc - moonHc
+        val dAz = normalizeSignedDelta(sunZn - moonZn) * cos(moonHc * DEG_TO_RAD)
+        val sep = hypot(dAlt, dAz).coerceAtLeast(1e-6)
+        val vertical = dAlt / sep
+        val lit = when {
+            illuminated < 0.04 -> null
+            illuminated >= 0.95 -> ObservedLimb.LOWER
+            vertical >= 0.35 -> ObservedLimb.UPPER
+            vertical <= -0.35 -> ObservedLimb.LOWER
+            else -> null
+        }
+        return MoonIllumination(illuminated, normalizeDegrees(pa), lit)
     }
 
     /**

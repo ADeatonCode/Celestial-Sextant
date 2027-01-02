@@ -309,8 +309,8 @@ fun CatalogSearchDialog(
         skyOverlayBodies.associateBy { it.id }
     }
     var searchQuery by remember { mutableStateOf("") }
-    var includeBelowHorizon by remember { mutableStateOf(false) }
-    var sortByClosest by remember { mutableStateOf(skyOverlayBodies.isNotEmpty()) }
+    val includeBelowHorizon = false
+    val sortByClosest = skyOverlayBodies.isNotEmpty()
 
     val aboveCount = remember(visibleHcById, overlayById) {
         AlmanacEngine.catalog.count { body ->
@@ -381,27 +381,6 @@ fun CatalogSearchDialog(
                         .fillMaxWidth()
                         .testTag("catalog_search_input")
                 )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    FilterChip(
-                        selected = includeBelowHorizon,
-                        onClick = { includeBelowHorizon = !includeBelowHorizon },
-                        label = { Text(if (includeBelowHorizon) "All 64" else "In Sky ($aboveCount)") },
-                        modifier = Modifier.testTag("catalog_toggle_horizon")
-                    )
-                    if (skyOverlayBodies.isNotEmpty()) {
-                        FilterChip(
-                            selected = sortByClosest,
-                            onClick = { sortByClosest = !sortByClosest },
-                            label = { Text(if (sortByClosest) "Closest" else "Brightest") },
-                            modifier = Modifier.testTag("catalog_toggle_sort")
-                        )
-                    }
-                }
 
                 if (matches.isEmpty()) {
                     Text(

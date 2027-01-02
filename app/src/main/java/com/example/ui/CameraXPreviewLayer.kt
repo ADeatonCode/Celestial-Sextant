@@ -30,9 +30,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.almanac.AlmanacEngine
+import com.example.almanac.ObservedLimb
 import com.example.diagnostics.DiagnosticLogger
 import com.example.sensors.BackCameraOrientationMath
 import com.example.sensors.BackCameraPose
+import com.example.sensors.LimbEdgeDetector
 import com.example.sensors.OpticalFrameExtractor
 import com.example.sensors.OpticalLockState
 import com.example.sensors.OpticalOffsetMath
@@ -245,7 +248,10 @@ internal fun CameraXPreviewLayer(
                         )
 
                         lastEmitMs = nowMs
-                        if (det == null) {
+                        val diskTarget = live.selectedBody.hasDiskLimb ||
+                            live.abaState.lockedBodyId.equals("SUN", true) ||
+                            live.abaState.lockedBodyId.equals("MOON", true)
+                        if (det == null && !diskTarget) {
                             hadLock = false
                             currentCallback(
                                 OpticalLockState(
@@ -256,18 +262,6 @@ internal fun CameraXPreviewLayer(
                             )
                             return@setAnalyzer
                         }
-
-                        val (vx, vy) = OpticalOffsetMath.mapImageToViewport(
-                            imgX = det.imgX,
-                            imgY = det.imgY,
-                            imgWidth = imgW,
-                            imgHeight = imgH,
-                            rotationDeg = rotDeg,
-                            viewWidth = viewW,
-                            viewHeight = viewH
-                        )
-                        val normX = (vx / viewW).coerceIn(0f, 1f)
-                        val normY = (vy / viewH).coerceIn(0f, 1f)
 
                         val zoomedVFov = live.cameraVerticalFovDeg.coerceIn(20.0, 110.0) / effZoom
                         // Match the camera frame's exact shutter timestamp against our IMU history buffer
@@ -283,6 +277,109 @@ internal fun CameraXPreviewLayer(
                                 "cameraTs=${imageProxy.imageInfo.timestamp} using latest fused pose"
                             )
                         }
+
+                        val diskBody = live.selectedBody.hasDiskLimb ||
+                            live.abaState.lockedBodyId.equals("SUN", true) ||
+                            live.abaState.lockedBodyId.equals("MOON", true)
+                        val diskBodyId = live.abaState.lockedBodyId?.takeIf {
+                            it.equals("SUN", true) || it.equals("MOON", true)
+                        } ?: live.selectedBody.id
+                        var trackImgX = det?.imgX ?: imgSearchX
+                        var trackImgY = det?.imgY ?: imgSearchY
+                        var limbDetected = false
+                        var chosenLimb: String? = null
+                        var limbReject: String? = null
+                        var edgeContrast = 0.0
+                        var edgeResidual = 0.0
+                        var diskRadiusPx = 0.0
+                        var expectedSdPx = 0.0
+                        if (diskBody && (diskBodyId.equals("SUN", true) || diskBodyId.equals("MOON", true))) {
+                            val halfVFovRad = Math.toRadians(live.cameraVerticalFovDeg.coerceIn(20.0, 110.0) * 0.5)
+                            val focalPx = (imgH.coerceAtLeast(1) * 0.5) * effZoom / kotlin.math.tan(halfVFovRad)
+                            val sdDeg = if (diskBodyId.equals("MOON", true)) {
+                                live.ephemeris.semiDiameterArcMin / 60.0
+                            } else {
+                                live.ephemeris.semiDiameterArcMin / 60.0
+                            }
+                            expectedSdPx = sdDeg * Math.toRadians(1.0) * focalPx
+                            val (upVx, upVy) = LimbEdgeDetector.skyUpInViewport(poseRollDeg)
+                            val (imgUpX, imgUpY) = OpticalOffsetMath.mapViewportToImage(
+                                vx = viewW / 2f + upVx * 40f,
+                                vy = viewH / 2f + upVy * 40f,
+                                imgWidth = imgW,
+                                imgHeight = imgH,
+                                rotationDeg = rotDeg,
+                                viewWidth = viewW,
+                                viewHeight = viewH
+                            )
+                            val (imgCtrX, imgCtrY) = OpticalOffsetMath.mapViewportToImage(
+                                vx = viewW / 2f,
+                                vy = viewH / 2f,
+                                imgWidth = imgW,
+                                imgHeight = imgH,
+                                rotationDeg = rotDeg,
+                                viewWidth = viewW,
+                                viewHeight = viewH
+                            )
+                            val moonIllum = if (diskBodyId.equals("MOON", true) && live.hasAssumedPosition) {
+                                AlmanacEngine.moonIllumination(live.utcEpochMs, live.assumedLatDeg, live.assumedLonDeg)
+                            } else null
+                            if (diskBodyId.equals("MOON", true) && moonIllum == null) {
+                                limbReject = "Moon limb not found: re-center / adjust zoom / check filter. (need GPS or assumed position for phase)"
+                            }
+                            val limb = LimbEdgeDetector.detect(
+                                luma = luma,
+                                width = imgW,
+                                height = imgH,
+                                searchCenterX = det?.imgX ?: imgSearchX,
+                                searchCenterY = det?.imgY ?: imgSearchY,
+                                searchRadiusPx = gateRadiusPx * 1.6f,
+                                skyUpX = imgUpX - imgCtrX,
+                                skyUpY = imgUpY - imgCtrY,
+                                expectedSdPx = expectedSdPx,
+                                bodyId = diskBodyId,
+                                moonLitLimb = moonIllum?.litVerticalLimb,
+                                moonIlluminatedFraction = moonIllum?.illuminatedFraction ?: 0.0
+                            )
+                            diskRadiusPx = limb.diskRadiusPx
+                            edgeContrast = limb.contrast
+                            edgeResidual = limb.residualPx
+                            limbReject = limb.rejectReason
+                            if (limb.reliable && limb.chosenLimb != null && limb.chosenLimb != ObservedLimb.CENTER) {
+                                val locked = live.abaState.lockedLimb
+                                if (locked != null && locked != limb.chosenLimb) {
+                                    limbDetected = false
+                                    chosenLimb = null
+                                    limbReject = "A–B–A limb changed: keep the same ${locked.code} limb"
+                                } else {
+                                    limbDetected = true
+                                    chosenLimb = limb.chosenLimb.code
+                                    trackImgX = limb.chosenX
+                                    trackImgY = limb.chosenY
+                                }
+                            } else {
+                                limbDetected = false
+                                chosenLimb = null
+                                limbReject = limb.rejectReason
+                                    ?: "${if (diskBodyId.equals("MOON", true)) "Moon" else "Sun"} limb not found: re-center / adjust zoom / check filter."
+                            }
+                            DiagnosticLogger.logEvent(
+                                "limb_edge",
+                                "body=$diskBodyId limb=${chosenLimb ?: "NONE"} contrast=${"%.1f".format(edgeContrast)} residualPx=${"%.2f".format(edgeResidual)} radiusPx=${"%.1f".format(diskRadiusPx)} expectedSdPx=${"%.1f".format(expectedSdPx)} reason=${limbReject ?: "ok"}"
+                            )
+                        }
+
+                        val (vx, vy) = OpticalOffsetMath.mapImageToViewport(
+                            imgX = trackImgX,
+                            imgY = trackImgY,
+                            imgWidth = imgW,
+                            imgHeight = imgH,
+                            rotationDeg = rotDeg,
+                            viewWidth = viewW,
+                            viewHeight = viewH
+                        )
+                        val normX = (vx / viewW).coerceIn(0f, 1f)
+                        val normY = (vy / viewH).coerceIn(0f, 1f)
 
                         val offset = OpticalOffsetMath.computeAngularOffsetFromPinhole(
                             dxPx = vx - viewW / 2f,
@@ -304,7 +401,11 @@ internal fun CameraXPreviewLayer(
                             poseAzDeg + offset.deltaAzDeg
                         )
 
-                        hadLock = true
+                        val diskLimbMissing = diskBody &&
+                            (diskBodyId.equals("SUN", true) || diskBodyId.equals("MOON", true)) &&
+                            !limbDetected
+                        val lockConfidence = det?.confidence ?: if (limbDetected) 0.7f else 0f
+                        hadLock = !diskLimbMissing
                         lastNormX = normX
                         lastNormY = normY
 
@@ -313,14 +414,14 @@ internal fun CameraXPreviewLayer(
                             sensorTimestampNs = live.sensor.latestTimestampNs,
                             poseHit = poseAtShutter != null,
                             fallbackLatest = poseAtShutter == null,
-                            confidence = det.confidence,
-                            rejected = fastMotion,
-                            locked = !fastMotion
+                            confidence = lockConfidence,
+                            rejected = fastMotion || diskLimbMissing,
+                            locked = !fastMotion && !diskLimbMissing
                         )
                         currentCallback(
                             OpticalLockState(
                                 enabled = true,
-                                isLocked = true,
+                                isLocked = !diskLimbMissing,
                                 screenNormX = normX,
                                 screenNormY = normY,
                                 deltaAltDeg = offset.deltaAltDeg,
@@ -328,11 +429,18 @@ internal fun CameraXPreviewLayer(
                                 totalOffsetDeg = offset.totalOffsetDeg,
                                 compensatedAltDeg = compAlt,
                                 compensatedAzDeg = compAz,
-                                confidence = det.confidence,
+                                confidence = lockConfidence,
                                 angularSpeedDegPerSec = live.sensor.angularSpeedDegPerSec,
                                 frameRejectedFastMotion = fastMotion,
                                 timestampMs = nowMs,
-                                lockedBodyId = live.selectedBody.id
+                                lockedBodyId = if (diskBody) diskBodyId else live.selectedBody.id,
+                                limbDetected = limbDetected,
+                                chosenLimb = chosenLimb,
+                                limbRejectReason = limbReject,
+                                edgeContrast = edgeContrast,
+                                edgeResidualPx = edgeResidual,
+                                diskRadiusPx = diskRadiusPx,
+                                expectedSdPx = expectedSdPx
                             )
                         )
                     } finally {

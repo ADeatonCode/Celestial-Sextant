@@ -26,8 +26,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Help
-import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Explore
@@ -92,10 +90,8 @@ import com.example.sensors.SextantSensorEngine
 import com.example.ui.AlignScreen
 import com.example.ui.AlmanacScreen
 import com.example.ui.CalibrateScreen
-import com.example.ui.DebugBenchmarkScreen
 import com.example.ui.FixAndLogScreen
 import com.example.ui.HelpScreen
-import com.example.ui.QuickGuideScreen
 import com.example.ui.SextantCameraScreen
 import com.example.ui.SextantViewModel
 import com.example.ui.SightsUiState
@@ -108,7 +104,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-// Lists the 6 main tabs at the bottom (or side rail on tablets).
+// Lists the 5 main tabs at the bottom (or side rail on tablets).
 enum class SextantTab(
     val route: String,
     val label: String,
@@ -119,8 +115,7 @@ enum class SextantTab(
     ALIGN("align", "Align", Icons.Filled.CenterFocusStrong, Icons.Outlined.CenterFocusStrong),
     ALMANAC("almanac", "Almanac", Icons.Filled.MenuBook, Icons.Outlined.MenuBook),
     FIX_LOG("fix_log", "Fixes", Icons.Filled.Explore, Icons.Outlined.Explore),
-    CALIBRATE("calibrate", "Calibrate", Icons.Filled.Tune, Icons.Outlined.Tune),
-    GUIDE("guide", "Guide", Icons.AutoMirrored.Filled.Help, Icons.AutoMirrored.Outlined.HelpOutline)
+    CALIBRATE("calibrate", "Calibrate", Icons.Filled.Tune, Icons.Outlined.Tune)
 }
 
 // This is where the Android app wakes up and starts drawing our screens.
@@ -145,8 +140,6 @@ fun CelestialSextantAppRoot() {
     }
     val disclaimerAccepted by preferencesRepository.disclaimerAcceptedFlow
         .collectAsStateWithLifecycle(initialValue = null)
-    val offlineLocalMode by preferencesRepository.offlineLocalModeFlow
-        .collectAsStateWithLifecycle(initialValue = null)
 
     val auth = remember { Firebase.auth }
     var currentUser by remember { mutableStateOf(auth.currentUser) }
@@ -160,57 +153,21 @@ fun CelestialSextantAppRoot() {
         onDispose { auth.removeAuthStateListener(listener) }
     }
 
+    // Offline-first: the sextant opens immediately. Cloud sign-in is optional.
     val user = currentUser
-    if (user == null && offlineLocalMode == null) {
-        // Brief local DataStore load so offline users don't see a flash of the login screen.
-        CelestialSextantTheme(nightVisionRed = false) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.background)
-            )
-        }
-    } else if (user == null && offlineLocalMode != true) {
-        // Nobody is signed in and Offline Local Mode isn't active yet.
-        CelestialSextantTheme(nightVisionRed = false) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                AuthScreen(
-                    allowAutoSignIn = disclaimerAccepted == true,
-                    onAuthSuccess = {
-                        scope.launch { preferencesRepository.setOfflineLocalMode(false) }
-                        currentUser = Firebase.auth.currentUser
-                    },
-                    onContinueOffline = {
-                        scope.launch { preferencesRepository.setOfflineLocalMode(true) }
-                    }
-                )
-                if (disclaimerAccepted == false) {
-                    NavigationDisclaimerOverlay(
-                        onAccept = {
-                            scope.launch { preferencesRepository.acceptNavigationDisclaimer() }
-                        }
-                    )
-                }
+    val isOffline = user == null
+    val uid = user?.uid ?: LocalOfflineSightStore.OFFLINE_USER_ID
+    key(uid, isOffline) {
+        AuthenticatedSextantShell(
+            currentUserId = uid,
+            userEmail = user?.email,
+            isOfflineMode = isOffline,
+            onExitOfflineToSignIn = {},
+            showDisclaimer = disclaimerAccepted == false,
+            onAcceptDisclaimer = {
+                scope.launch { preferencesRepository.acceptNavigationDisclaimer() }
             }
-        }
-    } else {
-        // Either signed in with Google OR running persistently in Offline Local Mode.
-        val isOffline = user == null
-        val uid = user?.uid ?: LocalOfflineSightStore.OFFLINE_USER_ID
-        key(uid, isOffline) {
-            AuthenticatedSextantShell(
-                currentUserId = uid,
-                userEmail = user?.email,
-                isOfflineMode = isOffline,
-                onExitOfflineToSignIn = {
-                    scope.launch { preferencesRepository.setOfflineLocalMode(false) }
-                },
-                showDisclaimer = disclaimerAccepted == false,
-                onAcceptDisclaimer = {
-                    scope.launch { preferencesRepository.acceptNavigationDisclaimer() }
-                }
-            )
-        }
+        )
     }
 }
 
@@ -369,7 +326,7 @@ private fun AuthenticatedSextantShell(
 
     var activeTab by rememberSaveable { mutableStateOf(SextantTab.SEXTANT) }
     var showHelpScreen by rememberSaveable { mutableStateOf(false) }
-    var showDebugScreen by rememberSaveable { mutableStateOf(false) }
+    var showSignIn by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(liveState.statusBanner) {
@@ -383,14 +340,14 @@ private fun AuthenticatedSextantShell(
     // Back returns from Help/Debug to the current tab, or from another tab back to the Sextant camera.
     if (showHelpScreen) {
         BackHandler { showHelpScreen = false }
-    } else if (showDebugScreen) {
-        BackHandler { showDebugScreen = false }
+    } else if (showSignIn) {
+        BackHandler { showSignIn = false }
     } else if (activeTab != SextantTab.SEXTANT) {
         BackHandler { activeTab = SextantTab.SEXTANT }
     }
 
     val sightCount = (sightsState as? SightsUiState.Success)?.sights?.size ?: 0
-    val isCameraTab = !showHelpScreen && !showDebugScreen &&
+    val isCameraTab = !showHelpScreen && !showSignIn &&
         (activeTab == SextantTab.SEXTANT || activeTab == SextantTab.ALIGN)
     var isPhoneInverted by remember { mutableStateOf(false) }
     val liveOptRoll = liveState.sensor.opticalRollDeg
@@ -407,7 +364,7 @@ private fun AuthenticatedSextantShell(
 
     val invertCameraUi = isCameraTab && isPhoneInverted
 
-    CelestialSextantTheme(nightVisionRed = liveState.settings.nightVisionRed) {
+    CelestialSextantTheme(nightVisionRed = liveState.nightVisionRed) {
         // Keep the root BoxWithConstraints (and CameraX PreviewView inside it) unrotated so the
         // live camera sky and AR geometry stay 100% locked to the real world when flipped 180°;
         // only pure-Compose text pills, HUD chrome, controls, and flip prompts rotate right-side up.
@@ -492,14 +449,11 @@ private fun AuthenticatedSextantShell(
                     Box(modifier = Modifier.weight(1f).fillMaxSize()) {
                         if (showHelpScreen) {
                             HelpScreen(onBack = { showHelpScreen = false })
-                        } else if (showDebugScreen) {
-                            DebugBenchmarkScreen(
-                                liveState = liveState,
-                                onSampleBurst = { config, label ->
-                                    viewModel.runThreeReadingStillnessBurst(config, label)
-                                },
-                                onCurrentBurstSample = viewModel::currentBurstSample,
-                                onBack = { showDebugScreen = false }
+                        } else if (showSignIn) {
+                            AuthScreen(
+                                allowAutoSignIn = false,
+                                onAuthSuccess = { showSignIn = false },
+                                onContinueOffline = { showSignIn = false }
                             )
                         } else when (activeTab) {
                             SextantTab.SEXTANT -> SextantCameraScreen(
@@ -513,25 +467,14 @@ private fun AuthenticatedSextantShell(
                                 onAdjustMicrometer = viewModel::setMicrometerTrim,
                                 onToggleNightVision = viewModel::toggleNightVision,
                                 onShootSight = viewModel::captureActiveTarget,
-                                onToggleAutoClosest = viewModel::toggleAutoSelectClosest,
+                                onToggleAutoClosest = viewModel::enableClosestProposal,
                                 onResetAzimuthBias = viewModel::resetAzimuthBias,
                                 onSnapArToTarget = viewModel::snapArAzimuthToSelectedTarget,
                                 onApplySeaStateProfile = viewModel::applySeaStateProfile,
                                 onOpenAlignTab = { activeTab = SextantTab.ALIGN },
                                 onCameraVerticalFovChanged = viewModel::updateCameraVerticalFov,
                                 onOpticalLockFrame = viewModel::onOpticalLockFrame,
-                                onToggleAbaMode = {
-                                    viewModel.updateCalibration { cur ->
-                                        when {
-                                            cur.abaCaptureEnabled && cur.abaFlipPoints == 3 ->
-                                                cur.copy(abaCaptureEnabled = true, abaFlipPoints = 2)
-                                            cur.abaCaptureEnabled ->
-                                                cur.copy(abaCaptureEnabled = false)
-                                            else ->
-                                                cur.copy(abaCaptureEnabled = true, abaFlipPoints = 3)
-                                        }
-                                    }
-                                },
+                                onToggleAbaMode = {},
                                 onResetAbaSequence = viewModel::cancelAbaSequence,
                                 onDismissRollPrompt = viewModel::dismissRollPrompt,
                                 onIdentifySightBody = viewModel::reassignSightBody,
@@ -588,12 +531,9 @@ private fun AuthenticatedSextantShell(
                             SextantTab.CALIBRATE -> CalibrateScreen(
                                 liveState = liveState,
                                 userEmail = userEmail,
-                                onUpdateDampingTau = viewModel::updateDampingTau,
                                 onUpdateCalibration = viewModel::updateCalibration,
                                 onResetOpticalCalibration = viewModel::resetOpticalCalibration,
-                                onSyncDrFromPhoneGps = viewModel::syncDrFromPhoneGps,
                                 onOpenHelp = { showHelpScreen = true },
-                                onOpenDebugBenchmark = { showDebugScreen = true },
                                 onExportDiagnostics = {
                                     val ok = DiagnosticExport.share(context.applicationContext)
                                     if (!ok) {
@@ -603,12 +543,7 @@ private fun AuthenticatedSextantShell(
                                     }
                                 },
                                 isOfflineMode = isOfflineMode,
-                                pendingOfflineCounts = pendingOfflineCounts,
-                                onSyncOfflineToCloud = viewModel::syncOfflineDataToCloud,
-                                onExitOfflineToSignIn = {
-                                    viewModel.stopHardwareSensors()
-                                    onExitOfflineToSignIn()
-                                },
+                                onOpenSignIn = { showSignIn = true },
                                 onSignOut = {
                                     viewModel.stopHardwareSensors()
                                     signOutUser(
@@ -616,13 +551,6 @@ private fun AuthenticatedSextantShell(
                                         scope = scope
                                     )
                                 }
-                            )
-
-                            SextantTab.GUIDE -> QuickGuideScreen(
-                                onOpenSextant = { activeTab = SextantTab.SEXTANT },
-                                onOpenAlign = { activeTab = SextantTab.ALIGN },
-                                onOpenFixes = { activeTab = SextantTab.FIX_LOG },
-                                onOpenFullManual = { showHelpScreen = true }
                             )
                         }
                     }

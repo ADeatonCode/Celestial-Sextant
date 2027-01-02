@@ -10,7 +10,7 @@ This file tracks architecture decisions, completed work across sessions, key inv
 - **Language / UI:** Kotlin + Jetpack Compose (Material 3) with `MarineBridge` and `Night-Vision Red` themes. Always keep Night-Vision Red strictly red-spectrum.
 - **Core Files:** Never modify `applicationId`, `signingConfigs`, `debug.keystore`, `app/build.gradle.kts` (externally managed snapshots may touch it), or remove `MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API` from `metadata.json`.
 - **Accessibility:** Minimum `48.dp` touch target on all interactive controls and meaningful `contentDescription` / `testTag` annotations.
-- **Database & Auth:** Cloud Firestore gated behind Google Sign-In (`CredentialManager`). Anonymous auth is prohibited. Always keep `firestore.rules` `hasOnly(...)` allowlists in sync with `SightRecord` / `SightRepository` and deploy via `deploy_firebase`.
+- **Database & Auth:** The app starts offline-first with a local logbook. Cloud Firestore sync is optional after Google Sign-In (`CredentialManager`). Anonymous auth is prohibited. Always keep `firestore.rules` `hasOnly(...)` allowlists in sync with `SightRecord` / `SightRepository` and deploy via `deploy_firebase`.
 - **Code Style:** Clear, plain-English comments explaining non-obvious math/behavior, keep `HelpScreen.kt` synced with new settings and workflows, and keep README.md accurate.
 - **Testing:** Never write Android instrumented (`androidTest`) tests; use local JVM / Robolectric unit tests via `./gradlew :app:testDebugUnitTest`.
 
@@ -129,6 +129,13 @@ This file tracks architecture decisions, completed work across sessions, key inv
 - Added fail-silent session logging (`com.example.diagnostics`) with no settings toggle. Files live in app-specific `diagnostics/` storage (adb-reachable without root), rotate to 10 sessions / 20 MB, and write off the main thread.
 - Hooked `SextantSensorEngine`, `PhoneLocationTracker`, `CameraXPreviewLayer`, `BurstCaptureUseCase`, and `SextantViewModel` for downsampled sensor summaries, camera clock/pose misses, GPS quality, burst stillness, and per-sight corrections.
 - Single UI action: **Calibrate → Export diagnostics** via FileProvider share sheet. Offline report: `tools/diagnostics/analyze_sextant_log.py`.
+
+### 14. Sextant simplification (no switches)
+- Removed Guide, Help chapter chips, Debug Benchmark, Lunars, USNO/IMCCE selectors, micrometer trim, manual almanac worksheet, and the Farley worksheet expander. Star Map stays, with its Almanac section and camera entry.
+- Capture is always 3-point A–B–A. Sea state, damping, night mode, AR labels, AE lock, closest-body proposal, GPS assumed position, and GPS clock correction are automatic.
+- Camera Sun/Moon sights reduce as CENTER to match Optical Lock's centroid. Hand-logged sights keep an explicit limb.
+- App starts offline-first. Calibrate keeps index error, assumed position / clock error when GPS is absent, Help, and Export diagnostics.
+- San Francisco is no longer a silent default DR.
 
 
 

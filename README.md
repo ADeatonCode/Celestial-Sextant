@@ -10,7 +10,7 @@ An Android celestial navigation and digital optical sextant app built with **Kot
 
 ### 1. Lifeboat-Grade Accuracy Pipeline
 Targets 3–10 arcminute repeatability without external hardware using four coordinated mechanisms:
-- **3-Point `A–B–A` (Standard) & 2-Point `A–B` (Alternate) Roll-Flip Protocol:** `A–B–A 3pt` is the default standard mode; toggle the viewfinder mode chip to switch to **`A–B 2pt`** (alternate) or **`Auto 3×`** (also selectable in **Calibrate**). After Shot A finishes, an in-window prompt instructs you to flip the phone `180°` and stays open until you tap **Close** or the `180°` flip is detected; after Shot B in `A–B–A` mode, the same prompt asks you to right the phone upright (`0°`). When held upside-down, the camera view, horizon/degree bars, AR star labels, controls, navigation bar, and prompt card automatically flip right-side up (with hysteresis so sideways tilts never flicker). Every flip phase automatically takes and averages 3 consecutive stillness-gated reticle readings on one tap, then logs directly into your currently selected **Fix**:
+- **3-Point `A–B–A` Roll-Flip Protocol:** Capture is always `A–B–A 3pt`. After Shot A finishes, an in-window prompt instructs you to flip the phone `180°` and stays open until you tap **Close** or the `180°` flip is detected; after Shot B in `A–B–A` mode, the same prompt asks you to right the phone upright (`0°`). When held upside-down, the camera view, horizon/degree bars, AR star labels, controls, navigation bar, and prompt card automatically flip right-side up (with hysteresis so sideways tilts never flicker). Every flip phase automatically takes and averages 3 consecutive stillness-gated reticle readings on one tap, then logs directly into your currently selected **Fix**:
   - **3-Point `A–B–A` (Standard):** **Shot A** (`0°`) → **Shot B** (`180°`) → **Shot A'** (`0°`), linearly interpolating `A` and `A'` to Shot B's UTC timestamp (`t_mid = t_B`) and averaging with `B`.
   - **2-Point `A–B` (Alternate):** **Shot A** (`0°`) → **Shot B** (`180°`), averaged as `(θA + θB) / 2` to cancel perpendicular accelerometer bias and camera-to-IMU boresight offset (scored up to `MEDIUM` since there is no return `A'` drift check).
   - Reports diagnostic `Δflip = (θA − θB) / 2` (and `drift_AA = θA' − θA` for 3-point).
@@ -18,7 +18,7 @@ Targets 3–10 arcminute repeatability without external hardware using four coor
 - **Camera2 Optical Centering & Hardware Guardrails:**
   - Infinity focus lock, Auto-Exposure Lock (`AE LCK`) for filtered Sun sights, and OIS disable/warning flag when supported.
   - Tight **inner 5% center reticle** circle to minimize lens radial distortion.
-  - Explicit Sun/Moon **Lower Limb (`LL`), Center (`CTR`), and Upper Limb (`UL`)** selector without double-counting semidiameter.
+  - Camera Sun/Moon sights reduce as **Center**, matching Optical Lock's brightness centroid. An explicit limb is only for a hand-logged sight.
   - Startup hardware capability probe (`TYPE_ACCELEROMETER`, `TYPE_GYROSCOPE`, `TYPE_GRAVITY`, Camera2 hardware level, OIS, AF infinity, AE/ISO/exposure ranges, `LENS_INTRINSIC_CALIBRATION`, lens pose, distortion, and timestamp source).
 - **Tiered Confidence Badges & Diagnostics:** Every saved sight records a badge and optional A–B–A telemetry alongside `Ho`:
   - **HIGH (Green):** Complete quiet A–B–A, `σ < 3'`, `|drift_AA| < 5'`, and consistent `Δflip`.
@@ -26,7 +26,7 @@ Targets 3–10 arcminute repeatability without external hardware using four coor
   - **LOW / RE-SHOOT (Red):** Failed stillness gate, `|drift_AA| > 10'`, exceeded time window, or single-shot fallback.
 
 ### 2. Smart Viewfinder & Sky Filtering
-- **AR / AR OFF Toggle:** Both the **Sextant** and **Align** tabs allow hiding AR overlays anytime so star/limb sighting is unobstructed.
+- **AR labels:** Shown while slewing and hidden once Optical Lock is on the target or Shoot is pressed.
 - **15 Brightest Sightable Objects:** Dynamically shows up to the 15 brightest celestial objects strictly above the horizon (`Hc > 0°`):
   - **Night / Twilight:** Up to 15 brightest risen objects (sorted brightest first).
   - **Low Daylight (Sun `0°–12°`):** Sun, risen Moon, and dawn/dusk Venus only.

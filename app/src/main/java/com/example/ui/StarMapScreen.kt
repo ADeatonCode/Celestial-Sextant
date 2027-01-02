@@ -90,8 +90,8 @@ fun StarMapScreen(
     }
 
     val standard = liveState.settings.almanacStandard
-    val refLat = if (liveState.phoneLocation.available) liveState.phoneLocation.latitude else liveState.settings.drLatDeg
-    val refLon = if (liveState.phoneLocation.available) liveState.phoneLocation.longitude else liveState.settings.drLonDeg
+    val refLat = if (liveState.hasAssumedPosition) liveState.assumedLatDeg else 0.0
+    val refLon = if (liveState.hasAssumedPosition) liveState.assumedLonDeg else 0.0
 
     var showLines by remember { mutableStateOf(true) }
     var showConstellationNames by remember { mutableStateOf(true) }

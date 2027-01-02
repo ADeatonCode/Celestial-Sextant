@@ -295,6 +295,8 @@ object DiagnosticLogger {
                     "satellites" to satelliteCount,
                     "gpsTimeMs" to gpsTimeMs,
                     "clockOffsetMs" to clockOffsetMs,
+                    "clockCorrectionMs" to clockOffsetMs,
+                    "clockCorrectionSource" to "gps",
                     "lat" to lat,
                     "lon" to lon
                 ),
