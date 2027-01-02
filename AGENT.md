@@ -131,7 +131,7 @@ This file tracks architecture decisions, completed work across sessions, key inv
 - Single UI action: **Calibrate → Export diagnostics** via FileProvider share sheet. Offline report: `tools/diagnostics/analyze_sextant_log.py`.
 
 ### 14. Sextant simplification (no switches)
-- Removed Guide, Help chapter chips, Debug Benchmark, Star Map, Lunars, USNO/IMCCE selectors, micrometer trim, manual almanac worksheet, and the Farley worksheet expander.
+- Removed Guide, Help chapter chips, Debug Benchmark, Lunars, USNO/IMCCE selectors, micrometer trim, manual almanac worksheet, and the Farley worksheet expander. Star Map stays, with its Almanac section and camera entry.
 - Capture is always 3-point A–B–A. Sea state, damping, night mode, AR labels, AE lock, closest-body proposal, GPS assumed position, and GPS clock correction are automatic.
 - Camera Sun/Moon sights reduce as CENTER to match Optical Lock's centroid. Hand-logged sights keep an explicit limb.
 - App starts offline-first. Calibrate keeps index error, assumed position / clock error when GPS is absent, Help, and Export diagnostics.

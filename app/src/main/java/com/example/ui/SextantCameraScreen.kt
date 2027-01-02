@@ -199,6 +199,7 @@ fun SextantCameraScreen(
         capturing = liveState.burstCapture.capturing
     )
     var showCompassTipDialog by remember { mutableStateOf(false) }
+    var showStarMap by remember { mutableStateOf(false) }
     var viewportWidthPx by remember { mutableIntStateOf(0) }
     var viewportHeightPx by remember { mutableIntStateOf(0) }
     var showUnidentifiedFlash by remember { mutableStateOf(false) }
@@ -1038,7 +1039,7 @@ fun SextantCameraScreen(
                     autoChipTestTag = "body_chip_closest",
                     bodyChipTestTagPrefix = "body_chip_",
                     skyOverlayBodies = liveState.skyOverlayBodies,
-                    onOpenStarMap = null
+                    onOpenStarMap = { showStarMap = true }
                 )
 
                 // Target Almanac Preview + Limb (LL / UL / CTR for Sun & Moon)
@@ -1423,5 +1424,16 @@ fun SextantCameraScreen(
         )
     }
 
+    if (showStarMap) {
+        StarMapScreen(
+            liveState = liveState,
+            onLockBodyForSight = { body ->
+                onSelectBody(body)
+                showStarMap = false
+            },
+            onBack = { showStarMap = false },
+            modifier = Modifier.fillMaxSize()
+        )
+    }
     } // end root Box
 }

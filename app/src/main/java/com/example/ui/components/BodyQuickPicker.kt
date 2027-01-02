@@ -228,6 +228,21 @@ fun BodyQuickPicker(
             )
         }
 
+        if (onOpenStarMap != null) {
+            IconButton(
+                onClick = onOpenStarMap,
+                enabled = autoChipEnabled,
+                modifier = Modifier.testTag("${bodyChipTestTagPrefix}star_map")
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.AutoAwesome,
+                    contentDescription = "Open constellation star map",
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
         if (visibleBodies.isEmpty()) {
             Text(
                 text = "Tap search for all 64 CN objects",

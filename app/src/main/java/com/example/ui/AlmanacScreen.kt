@@ -55,8 +55,7 @@ import java.util.TimeZone
 
 private enum class AlmanacSection(val label: String) {
     ALMANAC("Almanac"),
-    STAR_MAP("Star Map"),
-    LUNARS("Lunars")
+    STAR_MAP("Star Map")
 }
 
 // The "pocket star book" screen showing all 64 stars, planets, the Sun, and the Moon,
@@ -69,6 +68,7 @@ fun AlmanacScreen(
     onSelectBody: (CelestialBody) -> Unit
 ) {
     val standard = liveState.settings.almanacStandard
+    var section by remember { mutableStateOf(AlmanacSection.ALMANAC) }
     var query by remember { mutableStateOf("") }
     var categoryFilter by remember { mutableStateOf<BodyCategory?>(null) }
     val aboveHorizonOnly = true
@@ -107,6 +107,47 @@ fun AlmanacScreen(
         }
     }
 
+    if (section == AlmanacSection.STAR_MAP) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .statusBarsPadding()
+        ) {
+            SingleChoiceSegmentedButtonRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .testTag("almanac_section_selector")
+            ) {
+                AlmanacSection.entries.forEachIndexed { idx, entry ->
+                    SegmentedButton(
+                        shape = SegmentedButtonDefaults.itemShape(
+                            index = idx,
+                            count = AlmanacSection.entries.size
+                        ),
+                        selected = section == entry,
+                        onClick = { section = entry },
+                        modifier = Modifier.testTag("almanac_section_${entry.name.lowercase()}")
+                    ) {
+                        Text(
+                            text = entry.label,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+            }
+            StarMapScreen(
+                liveState = liveState,
+                onLockBodyForSight = onSelectBody,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            )
+        }
+        return
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -133,6 +174,31 @@ fun AlmanacScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.secondary
                     )
+                }
+            }
+
+            item {
+                SingleChoiceSegmentedButtonRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("almanac_section_selector")
+                ) {
+                    AlmanacSection.entries.forEachIndexed { idx, entry ->
+                        SegmentedButton(
+                            shape = SegmentedButtonDefaults.itemShape(
+                                index = idx,
+                                count = AlmanacSection.entries.size
+                            ),
+                            selected = section == entry,
+                            onClick = { section = entry },
+                            modifier = Modifier.testTag("almanac_section_${entry.name.lowercase()}")
+                        ) {
+                            Text(
+                                text = entry.label,
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                    }
                 }
             }
 
